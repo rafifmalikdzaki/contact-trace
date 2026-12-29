@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -12,7 +13,7 @@ from typing import Iterator
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -35,8 +36,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Contact-Trace SOTA Studio",
-    version="2.0.0",
-    description="Native Hugging Face Space serving full Contact-Trace UI + multi-model SOTA inference & MP4 export.",
+    version="3.0.0",
+    description="Native Hugging Face Space streaming SOTA vision studio (WebSocket + Batched SAHI + MP4 export).",
     lifespan=lifespan,
 )
 
@@ -89,7 +90,8 @@ def health() -> dict:
         "loadedModels": loaded,
         "device": _manager.device,
         "hardware": os.getenv("SPACE_HARDWARE", "cpu-basic"),
-        "version": "2.0.0",
+        "wsEndpoint": "/ws/stream",
+        "version": "3.0.0",
         "models": _manager.list_models(),
     }
 
@@ -109,6 +111,7 @@ async def analyze_frame(
     confidence: float = Form(0.35),
     model_key: str = Form(DEFAULT_MODEL_KEY),
     tiled: bool = Form(False),
+    tile_mode: str = Form(""),
 ) -> dict:
     raw = await file.read()
     try:
@@ -117,16 +120,89 @@ async def analyze_frame(
         raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
     detector = _manager.get(model_key)
-    dets, inf_ms = detector.detect(np.array(img), confidence=confidence, tiled=tiled)
+    resolved_mode = tile_mode or ("2x2" if tiled else "off")
+    dets, inf_ms = detector.detect(
+        np.array(img), confidence=confidence, tiled=tiled, tile_mode=resolved_mode
+    )
     return {
         "model": detector.model_name,
         "modelKey": detector.spec.key,
         "device": detector.device,
-        "tiled": tiled,
+        "tiled": resolved_mode != "off",
+        "tileMode": resolved_mode,
         "inferenceMs": round(inf_ms, 1),
         "count": len(dets),
         "detections": [d.to_dict() for d in dets],
     }
+
+
+@app.websocket("/ws/stream")
+async def ws_stream(websocket: WebSocket) -> None:
+    """Persistent low-latency WebSocket stream accepting binary JPEG frames and live config updates."""
+    await websocket.accept()
+    model_key = websocket.query_params.get("model_key", DEFAULT_MODEL_KEY)
+    confidence = float(websocket.query_params.get("confidence", "0.30"))
+    tile_mode = websocket.query_params.get("tile_mode", "off")
+    seq = 0
+
+    try:
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+
+            if message.get("text"):
+                try:
+                    cfg = json.loads(message["text"])
+                    if "model_key" in cfg:
+                        model_key = str(cfg["model_key"])
+                    if "confidence" in cfg:
+                        confidence = float(cfg["confidence"])
+                    if "tile_mode" in cfg:
+                        tile_mode = str(cfg["tile_mode"])
+                    await websocket.send_json(
+                        {
+                            "type": "config_ack",
+                            "modelKey": model_key,
+                            "confidence": confidence,
+                            "tileMode": tile_mode,
+                        }
+                    )
+                except Exception:
+                    pass
+                continue
+
+            raw_bytes = message.get("bytes")
+            if not raw_bytes:
+                continue
+
+            seq += 1
+
+            def _infer(data: bytes, mk: str, conf: float, tm: str):
+                arr = np.frombuffer(data, dtype=np.uint8)
+                bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if bgr is None:
+                    return [], 0.0, mk
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                det = _manager.get(mk)
+                out, ms = det.detect(rgb, confidence=conf, tile_mode=tm)
+                return out, ms, det.model_name
+
+            dets, inf_ms, model_name = await asyncio.to_thread(
+                _infer, raw_bytes, model_key, confidence, tile_mode
+            )
+            await websocket.send_json(
+                {
+                    "type": "detections",
+                    "seq": seq,
+                    "model": model_name,
+                    "inferenceMs": round(inf_ms, 1),
+                    "count": len(dets),
+                    "detections": [d.to_dict() for d in dets],
+                }
+            )
+    except WebSocketDisconnect:
+        return
 
 
 @app.post("/api/analyze-video")
@@ -194,12 +270,14 @@ async def analyze_video_stream(
     max_frames: int = Form(120),
     model_key: str = Form(DEFAULT_MODEL_KEY),
     tiled: bool = Form(False),
+    tile_mode: str = Form(""),
 ) -> StreamingResponse:
     """Streams NDJSON frame-by-frame SOTA detections with real-time progress telemetry."""
     raw = await file.read()
     if len(raw) > 80 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Video exceeds 80 MB limit")
 
+    resolved_mode = tile_mode or ("2x2" if tiled else "off")
     suffix = os.path.splitext(file.filename or "clip.mp4")[1] or ".mp4"
     tmp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
     tmp_file.write(raw)
@@ -208,7 +286,13 @@ async def analyze_video_stream(
 
     def event_stream() -> Iterator[bytes]:
         try:
-            mode_tag = "SAHI 2x2 Tiled" if tiled else "Standard"
+            mode_tag = (
+                "SAHI 3x2 Ultra"
+                if resolved_mode == "3x2"
+                else "SAHI 2x2"
+                if resolved_mode == "2x2"
+                else "Standard"
+            )
             yield (
                 json.dumps({"type": "status", "message": f"Loading {model_key} ({mode_tag}) on {_manager.device.upper()}..."})
                 + "\n"
@@ -229,6 +313,11 @@ async def analyze_video_stream(
                 else max_frames
             )
 
+            model_label = (
+                f"{detector.model_name} • {mode_tag}"
+                if resolved_mode != "off"
+                else detector.model_name
+            )
             yield (
                 json.dumps(
                     {
@@ -236,7 +325,7 @@ async def analyze_video_stream(
                         "fps": round(src_fps, 2),
                         "totalFrames": total_frames,
                         "expectedSamples": expected,
-                        "model": f"{detector.model_name} • SAHI 2x2" if tiled else detector.model_name,
+                        "model": model_label,
                         "modelKey": detector.spec.key,
                     }
                 )
@@ -251,7 +340,9 @@ async def analyze_video_stream(
                     break
                 if idx % stride == 0:
                     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                    dets, inf_ms = detector.detect(rgb, confidence=confidence, tiled=tiled)
+                    dets, inf_ms = detector.detect(
+                        rgb, confidence=confidence, tile_mode=resolved_mode
+                    )
                     sampled += 1
                     yield (
                         json.dumps(
@@ -275,7 +366,7 @@ async def analyze_video_stream(
                     {
                         "type": "done",
                         "sampledFrames": sampled,
-                        "model": f"{detector.model_name} • SAHI 2x2" if tiled else detector.model_name,
+                        "model": model_label,
                         "modelKey": detector.spec.key,
                     }
                 )

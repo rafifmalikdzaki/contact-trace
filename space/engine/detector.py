@@ -119,60 +119,69 @@ class SotaPersonDetector:
         )
         self._model.eval()
 
-    def _detect_single(
-        self, image_rgb: np.ndarray, confidence: float
-    ) -> List[PersonDetection]:
-        h, w = image_rgb.shape[:2]
-        if h == 0 or w == 0:
+    def _detect_batch(
+        self, crops_rgb: List[np.ndarray], confidence: float
+    ) -> List[List[PersonDetection]]:
+        """Runs a single batched neural forward pass across all full-frame + SAHI tiles."""
+        if not crops_rgb:
             return []
 
-        pil_img = Image.fromarray(image_rgb)
-        out: List[PersonDetection] = []
+        pil_imgs = [Image.fromarray(c) for c in crops_rgb]
+        sizes = [(c.shape[0], c.shape[1]) for c in crops_rgb]
 
         if self.spec.backend == "rfdetr" and self._model is not None:
-            sv_dets = self._model.predict(pil_img, threshold=confidence)
-            for box, score, cid in zip(
-                sv_dets.xyxy, sv_dets.confidence, sv_dets.class_id
+            batch_out: List[List[PersonDetection]] = []
+            for pil_img, (h, w) in zip(pil_imgs, sizes):
+                dets: List[PersonDetection] = []
+                sv_dets = self._model.predict(pil_img, threshold=confidence)
+                for box, score, cid in zip(
+                    sv_dets.xyxy, sv_dets.confidence, sv_dets.class_id
+                ):
+                    if int(cid) not in (0, 1):
+                        continue
+                    dets.append(
+                        PersonDetection(
+                            xmin=max(0.0, min(1.0, float(box[0]) / w)),
+                            ymin=max(0.0, min(1.0, float(box[1]) / h)),
+                            xmax=max(0.0, min(1.0, float(box[2]) / w)),
+                            ymax=max(0.0, min(1.0, float(box[3]) / h)),
+                            score=float(score),
+                        )
+                    )
+                batch_out.append(dets)
+            return batch_out
+
+        assert self._processor is not None and self._model is not None
+        inputs = self._processor(images=pil_imgs, return_tensors="pt").to(self.device)
+        outputs = self._model(**inputs)
+        target_sizes = torch.tensor(sizes, device=self.device)
+        results_list = self._processor.post_process_object_detection(
+            outputs,
+            target_sizes=target_sizes,
+            threshold=confidence,
+        )
+
+        id2label = self._model.config.id2label
+        batch_out = []
+        for results, (h, w) in zip(results_list, sizes):
+            dets = []
+            for score, label_id, box in zip(
+                results["scores"], results["labels"], results["boxes"]
             ):
-                if int(cid) not in (0, 1):
+                if str(id2label.get(int(label_id), "")).lower() != "person":
                     continue
-                out.append(
+                x1, y1, x2, y2 = [float(v) for v in box.tolist()]
+                dets.append(
                     PersonDetection(
-                        xmin=max(0.0, min(1.0, float(box[0]) / w)),
-                        ymin=max(0.0, min(1.0, float(box[1]) / h)),
-                        xmax=max(0.0, min(1.0, float(box[2]) / w)),
-                        ymax=max(0.0, min(1.0, float(box[3]) / h)),
+                        xmin=max(0.0, min(1.0, x1 / w)),
+                        ymin=max(0.0, min(1.0, y1 / h)),
+                        xmax=max(0.0, min(1.0, x2 / w)),
+                        ymax=max(0.0, min(1.0, y2 / h)),
                         score=float(score),
                     )
                 )
-            return out
-
-        assert self._processor is not None and self._model is not None
-        inputs = self._processor(images=pil_img, return_tensors="pt").to(self.device)
-        outputs = self._model(**inputs)
-        results = self._processor.post_process_object_detection(
-            outputs,
-            target_sizes=torch.tensor([(h, w)], device=self.device),
-            threshold=confidence,
-        )[0]
-
-        id2label = self._model.config.id2label
-        for score, label_id, box in zip(
-            results["scores"], results["labels"], results["boxes"]
-        ):
-            if str(id2label.get(int(label_id), "")).lower() != "person":
-                continue
-            x1, y1, x2, y2 = [float(v) for v in box.tolist()]
-            out.append(
-                PersonDetection(
-                    xmin=max(0.0, min(1.0, x1 / w)),
-                    ymin=max(0.0, min(1.0, y1 / h)),
-                    xmax=max(0.0, min(1.0, x2 / w)),
-                    ymax=max(0.0, min(1.0, y2 / h)),
-                    score=float(score),
-                )
-            )
-        return out
+            batch_out.append(dets)
+        return batch_out
 
     @staticmethod
     def _nms_merge(dets: List[PersonDetection], iou_thresh: float = 0.5) -> List[PersonDetection]:
@@ -193,7 +202,6 @@ class SotaPersonDetector:
                     continue
                 ka = max(0.0, k.xmax - k.xmin) * max(0.0, k.ymax - k.ymin)
                 union = ca + ka - inter
-                # Suppress if IoU is high OR candidate is almost fully contained inside a stronger box
                 if (union > 0 and inter / union >= iou_thresh) or (ca > 0 and inter / ca >= 0.85):
                     suppressed = True
                     break
@@ -207,40 +215,54 @@ class SotaPersonDetector:
         image_rgb: np.ndarray,
         confidence: float = 0.35,
         tiled: bool = False,
+        tile_mode: str = "",
     ) -> Tuple[List[PersonDetection], float]:
-        """Runs SOTA person detection (optionally with SAHI 2x2 overlapping tiles for dense crowds)."""
+        """Runs batched SOTA person detection (off / 2x2 SAHI / 3x2 Ultra Crowd SAHI)."""
         t0 = time.perf_counter()
         h, w = image_rgb.shape[:2]
         if h == 0 or w == 0:
             return [], 0.0
 
-        dets = self._detect_single(image_rgb, confidence)
+        mode = tile_mode.strip().lower() if tile_mode else ("2x2" if tiled else "off")
+        if mode not in ("2x2", "3x2") or w < 480 or h < 270:
+            dets = self._detect_batch([image_rgb], confidence)[0]
+            return dets, (time.perf_counter() - t0) * 1000.0
 
-        if tiled and w >= 480 and h >= 270:
-            # SAHI 2x2 overlapping tiles (20% overlap) to recover small distant pedestrians in dense scrambles
-            overlap = 0.20
-            tw = int(round(w * (0.5 + overlap * 0.5)))
-            th = int(round(h * (0.5 + overlap * 0.5)))
-            xs = [0, max(0, w - tw)]
-            ys = [0, max(0, h - th)]
-            merged = list(dets)
-            for y0 in ys:
-                for x0 in xs:
-                    crop = image_rgb[y0 : y0 + th, x0 : x0 + tw]
-                    ch, cw = crop.shape[:2]
-                    tile_dets = self._detect_single(crop, confidence)
-                    for td in tile_dets:
-                        merged.append(
-                            PersonDetection(
-                                xmin=(x0 + td.xmin * cw) / w,
-                                ymin=(y0 + td.ymin * ch) / h,
-                                xmax=(x0 + td.xmax * cw) / w,
-                                ymax=(y0 + td.ymax * ch) / h,
-                                score=td.score,
-                            )
-                        )
-            dets = self._nms_merge(merged, iou_thresh=0.48)
+        cols, rows = (3, 2) if mode == "3x2" else (2, 2)
+        overlap = 0.22
+        tw = int(round(w / (cols - overlap * (cols - 1))))
+        th = int(round(h / (rows - overlap * (rows - 1))))
+        xs = [
+            int(round(c * (w - tw) / max(1, cols - 1))) for c in range(cols)
+        ]
+        ys = [
+            int(round(r * (h - th) / max(1, rows - 1))) for r in range(rows)
+        ]
 
+        crops: List[np.ndarray] = [image_rgb]
+        offsets: List[Tuple[int, int, int, int]] = [(0, 0, w, h)]
+        for y0 in ys:
+            for x0 in xs:
+                crop = image_rgb[y0 : y0 + th, x0 : x0 + tw]
+                crops.append(crop)
+                offsets.append((x0, y0, crop.shape[1], crop.shape[0]))
+
+        # Single batched tensor forward pass across full frame + all tiles
+        batch_dets = self._detect_batch(crops, confidence)
+        merged: List[PersonDetection] = []
+        for det_list, (x0, y0, cw, ch) in zip(batch_dets, offsets):
+            for td in det_list:
+                merged.append(
+                    PersonDetection(
+                        xmin=(x0 + td.xmin * cw) / w,
+                        ymin=(y0 + td.ymin * ch) / h,
+                        xmax=(x0 + td.xmax * cw) / w,
+                        ymax=(y0 + td.ymax * ch) / h,
+                        score=td.score,
+                    )
+                )
+
+        dets = self._nms_merge(merged, iou_thresh=0.48)
         return dets, (time.perf_counter() - t0) * 1000.0
 
 
