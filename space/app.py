@@ -6,12 +6,14 @@ import io
 import os
 import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from engine.detector import SotaPersonDetector
@@ -42,10 +44,10 @@ app.add_middleware(
 )
 
 
-@app.get("/")
-def root() -> dict:
+@app.get("/api/info")
+def api_info() -> dict:
     return {
-        "service": "Contact-Trace SOTA API",
+        "service": "Contact-Trace SOTA Web + API",
         "docs": "/docs",
         "health": "/health",
         "frontend": "https://rafifmalikdzaki.github.io/contact-trace/",
@@ -139,3 +141,9 @@ async def analyze_video(
         "model": _detector.model_name,
         "frames": frames,
     }
+
+
+_STATIC_DIR = Path(__file__).parent / "static"
+if _STATIC_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(_STATIC_DIR), html=True), name="static")
+

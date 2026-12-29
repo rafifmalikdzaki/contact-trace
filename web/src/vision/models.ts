@@ -46,4 +46,7 @@ export const BROWSER_MODELS: ModelSpec[] = [
   },
 ];
 
-export const DEFAULT_HF_SPACE_URL = 'https://pytholove-contact-trace-api.hf.space';
+export const DEFAULT_HF_SPACE_URL =
+  typeof window !== 'undefined' && window.location.hostname.endsWith('.hf.space')
+    ? window.location.origin
+    : 'https://pytholove-contact-trace-api.hf.space';

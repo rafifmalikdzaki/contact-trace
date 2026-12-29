@@ -1,20 +1,20 @@
 ---
-title: Contact-Trace SOTA API
+title: Contact-Trace
 emoji: 🛰️
 colorFrom: red
 colorTo: gray
 sdk: docker
 app_port: 7860
+fullWidth: true
 pinned: false
 license: mit
-short_description: SOTA RF-DETR & D-FINE pedestrian contact tracing API
+short_description: SOTA RF-DETR & D-FINE pedestrian Voronoi contact tracing web app
 ---
 
-# Contact-Trace SOTA Inference API
+# Contact-Trace — SOTA Spatial Proxemics & Contact Tracing
 
-FastAPI backend powering server-side SOTA pedestrian detection (**RF-DETR / D-FINE**) and spatio-temporal Voronoi contact tracing for the [Contact-Trace GitHub Pages App](https://rafifmalikdzaki.github.io/contact-trace/).
+Full interactive web application + FastAPI SOTA inference backend (**RF-DETR / D-FINE + Metric Voronoi + 2-Hop Contact Tracing**).
 
-## Endpoints
-- `GET /health` — Model status, active SOTA architecture, and compute device (`cuda` / `cpu`)
-- `POST /api/analyze-frame` — Single-frame SOTA person detection
-- `POST /api/analyze-video` — Sampled multi-frame video detection + metric contact-trace summary
+- **GitHub Repository**: https://github.com/rafifmalikdzaki/contact-trace
+- **GitHub Pages Mirror**: https://rafifmalikdzaki.github.io/contact-trace/
+- **API Docs**: `/docs` | **Health**: `/health`
