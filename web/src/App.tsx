@@ -22,6 +22,11 @@ import {
 } from './vision/models';
 import { BrowserVisionClient, type VisionStatus } from './vision/visionClient';
 import {
+  SpaceWebSocketClient,
+  type TileMode,
+  type WsConnectionState,
+} from './vision/streamClient';
+import {
   analyzeImageOnSpace,
   checkSpaceHealth,
   renderAnnotatedMp4OnSpace,
@@ -70,7 +75,10 @@ export function App() {
   const [spaceModels, setSpaceModels] =
     useState<SpaceModelMeta[]>(DEFAULT_SPACE_MODELS);
   const [confidence, setConfidence] = useState<number>(0.24);
-  const [sahiTiled, setSahiTiled] = useState<boolean>(true);
+  const [tileMode, setTileMode] = useState<TileMode>('2x2');
+  const [wsLiveStreaming, setWsLiveStreaming] = useState<boolean>(false);
+  const [wsState, setWsState] = useState<WsConnectionState>('disconnected');
+  const [engineMs, setEngineMs] = useState<number>(0.8);
   const [mediaAspect, setMediaAspect] = useState<number>(16 / 9);
   const viewportWrapRef = useRef<HTMLDivElement | null>(null);
   const [stageBox, setStageBox] = useState<{ w: number; h: number } | null>(null);
@@ -149,23 +157,57 @@ export function App() {
     new ContactGraphEngine(DEFAULT_CONTACT_CONFIG)
   );
   const latestDetectionsRef = useRef<Detection[]>([]);
+  const detectionSeqRef = useRef<number>(0);
   const visionClientRef = useRef<BrowserVisionClient | null>(null);
   if (!visionClientRef.current) {
     visionClientRef.current = new BrowserVisionClient();
   }
+  const wsClientRef = useRef<SpaceWebSocketClient | null>(null);
+  if (!wsClientRef.current) {
+    wsClientRef.current = new SpaceWebSocketClient();
+  }
 
-  // Wire worker callbacks once
+  // Wire worker & WebSocket streaming callbacks once
   useEffect(() => {
     const client = visionClientRef.current!;
     client.onStatus((status) => setVisionStatus(status));
     client.onDetections(({ detections, inferenceMs: ms }) => {
       latestDetectionsRef.current = detections;
+      detectionSeqRef.current += 1;
       setInferenceMs(ms);
     });
+
+    const ws = wsClientRef.current!;
+    ws.onState((s) => setWsState(s));
+    ws.onDetections(({ detections, inferenceMs: ms, model }) => {
+      latestDetectionsRef.current = detections;
+      detectionSeqRef.current += 1;
+      setInferenceMs(ms);
+      if (model) setSpaceModelLabel(model);
+    });
+
     return () => {
       client.dispose();
+      ws.disconnect();
     };
   }, []);
+
+  // Push live config updates over the active WebSocket without reconnecting
+  useEffect(() => {
+    if (wsLiveStreaming) {
+      wsClientRef.current?.updateConfig(spaceModelKey, confidence, tileMode);
+    }
+  }, [wsLiveStreaming, spaceModelKey, confidence, tileMode]);
+
+  const handleToggleWsStream = useCallback(() => {
+    if (wsLiveStreaming) {
+      wsClientRef.current?.disconnect();
+      setWsLiveStreaming(false);
+    } else {
+      setWsLiveStreaming(true);
+      wsClientRef.current?.connect(spaceUrl, spaceModelKey, confidence, tileMode);
+    }
+  }, [confidence, spaceModelKey, spaceUrl, tileMode, wsLiveStreaming]);
 
   // Auto-ping HF Space on mount so native status & model list populate immediately
   const handleCheckSpace = useCallback(async () => {
@@ -290,9 +332,10 @@ export function App() {
             file,
             key,
             confidence,
-            sahiTiled
+            tileMode
           );
           latestDetectionsRef.current = res.detections;
+          detectionSeqRef.current += 1;
           setInferenceMs(res.inferenceMs);
           setSpaceModelLabel(res.model);
           setSpaceHealth('online');
@@ -303,7 +346,7 @@ export function App() {
             key,
             6,
             confidence,
-            sahiTiled,
+            tileMode,
             (ev) => {
               setStreamProgress(ev);
               if (ev.lastInferenceMs > 0) setInferenceMs(ev.lastInferenceMs);
@@ -330,7 +373,7 @@ export function App() {
         setStreamProgress(null);
       }
     },
-    [confidence, sahiTiled, spaceUrl]
+    [confidence, spaceUrl, tileMode]
   );
 
   // Switch between bundled real CCTV feeds (Shibuya, Oxford, Zurich, PETS 2009)
@@ -347,7 +390,11 @@ export function App() {
     setCalibration(feed.calibration);
     setConfidence(feed.defaultConfidence);
     setSpaceModelKey(feed.defaultModelKey);
-    setSahiTiled(feed.defaultTiled);
+    setTileMode(feed.defaultTiled ? '2x2' : 'off');
+    if (wsLiveStreaming) {
+      wsClientRef.current?.disconnect();
+      setWsLiveStreaming(false);
+    }
     setConfig((prev) => ({
       ...prev,
       maxVoronoiRadiusM: feed.defaultMaxVoronoiRadiusM,
@@ -397,7 +444,7 @@ export function App() {
     } catch {
       // Ignore
     }
-  }, []);
+  }, [wsLiveStreaming]);
 
   // Auto-load Shibuya Scramble Crossing immediately on Hugging Face Spaces
   const didAutoLoadSpaceSample = useRef(false);
@@ -509,9 +556,11 @@ export function App() {
 
   const engineBadge =
     sourceMode === 'simulation'
-      ? 'SIMULATOR • SOCIAL-FORCE'
+      ? 'SIMULATOR • O(N) SPATIAL-HASH'
       : inferenceBackend === 'hf-space'
-        ? `HF SPACE • ${spaceModelLabel.toUpperCase()}`
+        ? wsLiveStreaming
+          ? `LIVE WS STREAM • ${spaceModelLabel.toUpperCase()}`
+          : `60HZ STREAM • ${spaceModelLabel.toUpperCase()}`
         : `${
             BROWSER_MODELS.find((m) => m.id === browserModelId)?.name.toUpperCase() ??
             'D-FINE'
@@ -541,7 +590,10 @@ export function App() {
               videoEl={videoEl}
               imageEl={imageEl}
               visionClient={visionClientRef.current}
+              wsClient={wsClientRef.current}
+              wsLiveStreaming={wsLiveStreaming}
               latestDetectionsRef={latestDetectionsRef}
+              detectionSeqRef={detectionSeqRef}
               spaceAnalysis={spaceAnalysis}
               calibration={calibration}
               config={config}
@@ -554,10 +606,16 @@ export function App() {
               onSelectTrack={setSelectedTrackId}
               onMediaAspectChange={setMediaAspect}
               contactGraphRef={contactGraphRef}
-              onFrameSnapshot={({ telemetry: t, selectedCell: sc, trace: tr }) => {
+              onFrameSnapshot={({
+                telemetry: t,
+                selectedCell: sc,
+                trace: tr,
+                engineMs: ems,
+              }) => {
                 setTelemetry(t);
                 setSelectedCell(sc);
                 setTrace(tr);
+                setEngineMs(ems);
                 const now = performance.now();
                 if (now - lastTimelineSampleRef.current > 450) {
                   lastTimelineSampleRef.current = now;
@@ -601,6 +659,7 @@ export function App() {
           telemetry={telemetry}
           engineBadge={engineBadge}
           inferenceMs={sourceMode === 'simulation' ? null : inferenceMs}
+          engineMs={engineMs}
         />
       </main>
 
@@ -608,12 +667,15 @@ export function App() {
         <ControlSidebar
           sourceMode={sourceMode}
           onSourceModeChange={(mode) => {
+            if (wsLiveStreaming) {
+              wsClientRef.current?.disconnect();
+              setWsLiveStreaming(false);
+            }
             setSourceMode(mode);
             setPaused(false);
             setResetCounter((c) => c + 1);
             setTimeline([]);
             if (mode === 'webcam') {
-              setInferenceBackend('browser');
               setCalibration(createDefaultCalibration());
             } else if (mode === 'simulation') {
               setCalibration(createDefaultCalibration());
@@ -622,7 +684,13 @@ export function App() {
             }
           }}
           inferenceBackend={inferenceBackend}
-          onInferenceBackendChange={setInferenceBackend}
+          onInferenceBackendChange={(b) => {
+            if (b !== 'hf-space' && wsLiveStreaming) {
+              wsClientRef.current?.disconnect();
+              setWsLiveStreaming(false);
+            }
+            setInferenceBackend(b);
+          }}
           browserModelId={browserModelId}
           onBrowserModelChange={setBrowserModelId}
           spaceModelKey={spaceModelKey}
@@ -630,8 +698,11 @@ export function App() {
           spaceModels={spaceModels}
           confidence={confidence}
           onConfidenceChange={setConfidence}
-          sahiTiled={sahiTiled}
-          onSahiTiledChange={setSahiTiled}
+          tileMode={tileMode}
+          onTileModeChange={setTileMode}
+          wsLiveStreaming={wsLiveStreaming}
+          wsState={wsState}
+          onToggleWsStream={handleToggleWsStream}
           visionStatus={visionStatus}
           spaceUrl={spaceUrl}
           onSpaceUrlChange={setSpaceUrl}

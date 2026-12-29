@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { buildHomography } from '../engine/homography';
 import { computeMetricVoronoi, classifyProxemicZone } from '../engine/voronoi';
 import { ContactGraphEngine } from '../engine/contactGraph';
+import { KeyframeInterpolator } from '../engine/interpolator';
 import { MultiObjectTracker } from '../engine/tracker';
 import { CrossingSimulator } from '../engine/simulator';
 import type {
@@ -14,6 +15,7 @@ import type {
   VoronoiCellData,
 } from '../engine/types';
 import type { BrowserVisionClient } from '../vision/visionClient';
+import type { SpaceWebSocketClient } from '../vision/streamClient';
 import type { SpaceVideoAnalysisResponse } from '../vision/spaceClient';
 import type {
   InferenceBackend,
@@ -27,7 +29,10 @@ interface ViewportCanvasProps {
   videoEl: HTMLVideoElement | null;
   imageEl: HTMLImageElement | null;
   visionClient: BrowserVisionClient;
+  wsClient: SpaceWebSocketClient;
+  wsLiveStreaming: boolean;
   latestDetectionsRef: React.MutableRefObject<Detection[]>;
+  detectionSeqRef: React.MutableRefObject<number>;
   spaceAnalysis: SpaceVideoAnalysisResponse | null;
   calibration: HomographyCalibration;
   config: ContactTraceConfig;
@@ -44,6 +49,7 @@ interface ViewportCanvasProps {
     telemetry: CrowdTelemetry;
     selectedCell: VoronoiCellData | null;
     trace: IndexTraceResult | null;
+    engineMs: number;
   }) => void;
 }
 
@@ -72,7 +78,10 @@ export function ViewportCanvas({
   videoEl,
   imageEl,
   visionClient,
+  wsClient,
+  wsLiveStreaming,
   latestDetectionsRef,
+  detectionSeqRef,
   spaceAnalysis,
   calibration,
   config,
@@ -90,6 +99,9 @@ export function ViewportCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastReportedAspectRef = useRef<number>(0);
   const lastVideoTimeRef = useRef<number>(0);
+  const lastAssimilatedSeqRef = useRef<number>(0);
+  const lastAssimilatedTimeRef = useRef<number>(0);
+  const interpolatorRef = useRef<KeyframeInterpolator>(new KeyframeInterpolator());
   const simulatorRef = useRef<CrossingSimulator>(
     new CrossingSimulator(calibration.widthMeters, calibration.heightMeters, simCount)
   );
@@ -100,6 +112,7 @@ export function ViewportCanvas({
   const propsRef = useRef({
     sourceMode,
     inferenceBackend,
+    wsLiveStreaming,
     videoEl,
     imageEl,
     spaceAnalysis,
@@ -116,6 +129,7 @@ export function ViewportCanvas({
   propsRef.current = {
     sourceMode,
     inferenceBackend,
+    wsLiveStreaming,
     videoEl,
     imageEl,
     spaceAnalysis,
@@ -142,8 +156,10 @@ export function ViewportCanvas({
     simulatorRef.current.reset();
     trackerRef.current.reset(101);
     contactGraphRef.current.reset();
+    interpolatorRef.current.reset();
     latestDetectionsRef.current = [];
     lastVideoTimeRef.current = 0;
+    lastAssimilatedSeqRef.current = 0;
   }, [resetCounter, contactGraphRef, latestDetectionsRef]);
 
   useEffect(() => {
@@ -151,6 +167,7 @@ export function ViewportCanvas({
     let lastTime = performance.now();
     let lastSnapshotTime = 0;
     let smoothedFps = 60;
+    let smoothedEngineMs = 0.8;
 
     const render = (now: number) => {
       rafId = requestAnimationFrame(render);
@@ -184,6 +201,7 @@ export function ViewportCanvas({
         return;
       }
 
+      const engStart = performance.now();
       let tracks: TrackedPerson[] = lastTracksRef.current;
       trackerRef.current.setConfidenceThresholds(p.confidence);
 
@@ -209,7 +227,6 @@ export function ViewportCanvas({
         if (p.imageEl.naturalWidth > 0 && p.imageEl.naturalHeight > 0) {
           reportAspect(p.imageEl.naturalWidth / p.imageEl.naturalHeight);
         }
-        // Static CCTV / street photo inspection mode
         ctx.fillStyle = '#090a0c';
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(p.imageEl, 0, 0, width, height);
@@ -234,34 +251,56 @@ export function ViewportCanvas({
             if (vid.currentTime + 0.5 < lastVideoTimeRef.current) {
               trackerRef.current.reset(101);
               contactGraphRef.current.reset();
+              interpolatorRef.current.reset();
             }
             lastVideoTimeRef.current = vid.currentTime;
 
-            if (p.inferenceBackend === 'hf-space' && p.spaceAnalysis) {
-              const tSec = vid.currentTime;
-              const frames = p.spaceAnalysis.frames;
-              if (frames.length > 0) {
-                let best = frames[0];
-                let bestDiff = Math.abs(best.timeSec - tSec);
-                for (let i = 1; i < frames.length; i++) {
-                  const d = Math.abs(frames[i].timeSec - tSec);
-                  if (d < bestDiff) {
-                    bestDiff = d;
-                    best = frames[i];
-                  }
-                }
-                const filtered = best.detections.filter(
-                  (d) => d.score >= p.confidence
+            if (p.inferenceBackend === 'hf-space' && p.wsLiveStreaming) {
+              // Real-time persistent WebSocket stream + decoupled 60Hz Kalman prediction
+              wsClient.submitVideoFrame(vid, 640);
+              const seq = detectionSeqRef.current;
+              if (seq !== lastAssimilatedSeqRef.current) {
+                const obsDt = Math.max(
+                  1 / 60,
+                  Math.min(0.5, (now - lastAssimilatedTimeRef.current) / 1000)
                 );
-                tracks = trackerRef.current.update(filtered, H, dtSec);
+                lastAssimilatedSeqRef.current = seq;
+                lastAssimilatedTimeRef.current = now;
+                tracks = trackerRef.current.update(
+                  latestDetectionsRef.current,
+                  H,
+                  obsDt
+                );
+              } else {
+                tracks = trackerRef.current.predict(H, dtSec);
               }
-            } else if (p.inferenceBackend === 'browser') {
-              visionClient.submitVideoFrame(vid, p.confidence, 512);
-              tracks = trackerRef.current.update(
-                latestDetectionsRef.current,
-                H,
-                dtSec
+            } else if (p.inferenceBackend === 'hf-space' && p.spaceAnalysis) {
+              // Continuous 60Hz sub-frame trajectory interpolation between SOTA keyframes
+              const interpolated = interpolatorRef.current.sampleAt(
+                p.spaceAnalysis.frames,
+                vid.currentTime,
+                p.confidence
               );
+              tracks = trackerRef.current.update(interpolated, H, dtSec);
+            } else if (p.inferenceBackend === 'browser') {
+              // Non-blocking WebGPU/WASM worker + decoupled 60Hz Kalman prediction
+              visionClient.submitVideoFrame(vid, p.confidence, 512);
+              const seq = detectionSeqRef.current;
+              if (seq !== lastAssimilatedSeqRef.current) {
+                const obsDt = Math.max(
+                  1 / 60,
+                  Math.min(0.5, (now - lastAssimilatedTimeRef.current) / 1000)
+                );
+                lastAssimilatedSeqRef.current = seq;
+                lastAssimilatedTimeRef.current = now;
+                tracks = trackerRef.current.update(
+                  latestDetectionsRef.current,
+                  H,
+                  obsDt
+                );
+              } else {
+                tracks = trackerRef.current.predict(H, dtSec);
+              }
             }
             contactGraphRef.current.step(tracks, dtSec);
           }
@@ -294,6 +333,8 @@ export function ViewportCanvas({
         p.config.maxVoronoiRadiusM
       );
       lastCellsRef.current = cells;
+      const engElapsed = performance.now() - engStart;
+      smoothedEngineMs = smoothedEngineMs * 0.88 + engElapsed * 0.12;
 
       let activeId = p.selectedTrackId;
       if (activeId === null || !tracks.some((t) => t.id === activeId)) {
@@ -484,16 +525,24 @@ export function ViewportCanvas({
             occupied.add(`${gx}:${gy}`);
           }
 
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.95)';
-          ctx.shadowBlur = 4 * dpr;
+          // Fast crisp 1px dark offset drop-shadow (eliminates slow software shadowBlur)
+          const off = Math.max(1, Math.round(dpr));
+          const y1 = ly - fontSize * 0.58;
+          const y2 = ly + fontSize * 0.58;
+          const areaStr = `${cell.areaSqM.toFixed(2)}m²`;
+
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.92)';
+          ctx.fillText(cell.tag, lx + off, y1 + off);
+          ctx.fillText(areaStr, lx + off, y2 + off);
+
           ctx.fillStyle = isFocus
             ? '#f06558'
             : isFirst
               ? '#fbbf24'
-              : 'rgba(242, 245, 248, 0.90)';
+              : 'rgba(242, 245, 248, 0.92)';
 
-          ctx.fillText(cell.tag, lx, ly - fontSize * 0.58);
-          ctx.fillText(`${cell.areaSqM.toFixed(2)}m²`, lx, ly + fontSize * 0.58);
+          ctx.fillText(cell.tag, lx, y1);
+          ctx.fillText(areaStr, lx, y2);
         }
         ctx.restore();
       }
@@ -506,7 +555,7 @@ export function ViewportCanvas({
           n > 0 ? cells.reduce((s, c) => s + c.areaSqM, 0) / n : 0;
         const sortedR = cells.map((c) => c.effectiveRadiusM).sort((a, b) => a - b);
         const medianR = n > 0 ? sortedR[Math.floor(n / 2)] : 0;
-        const activeContacts = contactGraphRef.current.getActiveEdges().length;
+        const activeContacts = contactGraphRef.current.getActiveEdgeCount();
         const confirmedExposures =
           contactGraphRef.current.getConfirmedEdges().length;
         const densityRatio =
@@ -533,13 +582,14 @@ export function ViewportCanvas({
           },
           selectedCell,
           trace,
+          engineMs: smoothedEngineMs,
         });
       }
     };
 
     rafId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(rafId);
-  }, [contactGraphRef, latestDetectionsRef, visionClient]);
+  }, [contactGraphRef, detectionSeqRef, latestDetectionsRef, visionClient, wsClient]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;

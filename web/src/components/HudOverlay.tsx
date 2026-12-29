@@ -82,12 +82,14 @@ interface StatusFooterBarProps {
   telemetry: CrowdTelemetry;
   engineBadge: string;
   inferenceMs: number | null;
+  engineMs: number;
 }
 
 export function StatusFooterBar({
   telemetry,
   engineBadge,
   inferenceMs,
+  engineMs,
 }: StatusFooterBarProps) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 bg-[#090a0d] px-3 py-1.5 font-mono text-[10px] sm:text-[11px] text-zinc-300">
@@ -95,12 +97,15 @@ export function StatusFooterBar({
         <span className="rounded border border-white/15 bg-zinc-900 px-2 py-0.5 text-zinc-200">
           {engineBadge}
         </span>
-        <span className="rounded border border-white/15 bg-zinc-900 px-2 py-0.5">
+        <span className="rounded border border-emerald-500/30 bg-emerald-950/40 px-2 py-0.5 text-emerald-300">
           {Math.round(telemetry.fps)} FPS
         </span>
+        <span className="rounded border border-white/15 bg-zinc-900 px-2 py-0.5 text-zinc-300">
+          ENG {engineMs.toFixed(1)}ms
+        </span>
         {inferenceMs !== null && inferenceMs > 0 && (
-          <span className="rounded border border-white/15 bg-zinc-900 px-2 py-0.5">
-            INF {Math.round(inferenceMs)}ms
+          <span className="rounded border border-sky-500/30 bg-sky-950/40 px-2 py-0.5 text-sky-300">
+            STREAM {Math.round(inferenceMs)}ms
           </span>
         )}
         <span className="rounded border border-amber-500/30 bg-amber-950/50 px-2 py-0.5 text-amber-300">

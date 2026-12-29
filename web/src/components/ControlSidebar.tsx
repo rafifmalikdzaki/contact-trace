@@ -9,6 +9,7 @@ import {
   Film,
   Pause,
   Play,
+  Radio,
   RotateCcw,
   SlidersHorizontal,
   Upload,
@@ -23,6 +24,7 @@ import {
   type SpaceModelMeta,
 } from '../vision/models';
 import type { VisionStatus } from '../vision/visionClient';
+import type { TileMode, WsConnectionState } from '../vision/streamClient';
 import type { StreamProgressEvent } from '../vision/spaceClient';
 import type {
   ContactTraceConfig,
@@ -54,8 +56,11 @@ interface ControlSidebarProps {
   spaceModels: SpaceModelMeta[];
   confidence: number;
   onConfidenceChange: (v: number) => void;
-  sahiTiled: boolean;
-  onSahiTiledChange: (v: boolean) => void;
+  tileMode: TileMode;
+  onTileModeChange: (m: TileMode) => void;
+  wsLiveStreaming: boolean;
+  wsState: WsConnectionState;
+  onToggleWsStream: () => void;
   visionStatus: VisionStatus;
   spaceUrl: string;
   onSpaceUrlChange: (url: string) => void;
@@ -107,8 +112,11 @@ export function ControlSidebar(props: ControlSidebarProps) {
     spaceModels,
     confidence,
     onConfidenceChange,
-    sahiTiled,
-    onSahiTiledChange,
+    tileMode,
+    onTileModeChange,
+    wsLiveStreaming,
+    wsState,
+    onToggleWsStream,
     visionStatus,
     spaceUrl,
     onSpaceUrlChange,
@@ -270,13 +278,14 @@ export function ControlSidebar(props: ControlSidebarProps) {
           {sourceMode === 'simulation' && (
             <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 space-y-1.5">
               <div className="flex justify-between font-mono text-[11px]">
-                <span className="text-zinc-400">Crowd Density (N)</span>
+                <span className="text-zinc-400">Crowd Density (N — up to 500)</span>
                 <span className="text-white">{simCount}</span>
               </div>
               <input
                 type="range"
                 min={12}
-                max={140}
+                max={500}
+                step={4}
                 value={simCount}
                 onChange={(e) => onSimCountChange(Number(e.target.value))}
                 className="w-full accent-[#e85a4f]"
@@ -380,9 +389,8 @@ export function ControlSidebar(props: ControlSidebarProps) {
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
-                disabled={sourceMode === 'webcam'}
                 onClick={() => onInferenceBackendChange('hf-space')}
-                className={`flex items-center justify-center gap-1.5 rounded-md border px-2 py-1.5 font-mono text-[10px] transition-colors disabled:opacity-40 ${
+                className={`flex items-center justify-center gap-1.5 rounded-md border px-2 py-1.5 font-mono text-[10px] transition-colors ${
                   inferenceBackend === 'hf-space'
                     ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
                     : 'border-zinc-800 bg-zinc-900/70 text-zinc-400 hover:text-zinc-200'
@@ -443,15 +451,34 @@ export function ControlSidebar(props: ControlSidebarProps) {
                   />
                 </div>
 
-                <label className="flex cursor-pointer items-center justify-between rounded border border-zinc-800 bg-zinc-950/70 px-2 py-1.5 text-[10px] text-zinc-300">
-                  <span>Dense Crowd Tiling (SAHI 2×2)</span>
-                  <input
-                    type="checkbox"
-                    checked={sahiTiled}
-                    onChange={(e) => onSahiTiledChange(e.target.checked)}
-                    className="accent-sky-400"
-                  />
-                </label>
+                <div className="space-y-1">
+                  <div className="flex justify-between text-zinc-400">
+                    <span>Crowd Tiling (Batched SAHI)</span>
+                    <span className="text-sky-300 uppercase">{tileMode}</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'off', label: 'Fast 1×' },
+                        { id: '2x2', label: 'SAHI 2×2' },
+                        { id: '3x2', label: 'Ultra 3×2' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onTileModeChange(opt.id)}
+                        className={`rounded border py-1 text-[9.5px] transition-colors ${
+                          tileMode === opt.id
+                            ? 'border-sky-400/70 bg-sky-500/20 text-sky-100'
+                            : 'border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
                 {showEndpointInput && (
                   <input
@@ -460,6 +487,27 @@ export function ControlSidebar(props: ControlSidebarProps) {
                     onChange={(e) => onSpaceUrlChange(e.target.value)}
                     className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[10px] text-zinc-200"
                   />
+                )}
+
+                {!mediaIsImage && (mediaFileName || sourceMode === 'webcam') && (
+                  <button
+                    type="button"
+                    onClick={onToggleWsStream}
+                    className={`flex w-full items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                      wsLiveStreaming
+                        ? 'border-emerald-500/70 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                        : 'border-zinc-700 bg-zinc-950 text-zinc-200 hover:border-emerald-500/50 hover:text-white'
+                    }`}
+                  >
+                    <Radio
+                      className={`h-3.5 w-3.5 ${
+                        wsLiveStreaming ? 'text-emerald-400 animate-pulse' : 'text-zinc-400'
+                      }`}
+                    />
+                    {wsLiveStreaming
+                      ? `Live WebSocket (${wsState.toUpperCase()}) — Stop`
+                      : 'Start Live WebSocket Stream (/ws)'}
+                  </button>
                 )}
 
                 {mediaFileName && (

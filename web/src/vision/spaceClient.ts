@@ -4,6 +4,7 @@ import type {
   HomographyCalibration,
 } from '../engine/types';
 import type { SpaceModelKey, SpaceModelMeta } from './models';
+import type { TileMode } from './streamClient';
 
 export interface SpaceHealthResponse {
   status: string;
@@ -64,14 +65,15 @@ export async function analyzeImageOnSpace(
   file: File,
   modelKey: SpaceModelKey = 'dfine-nano',
   confidence = 0.35,
-  tiled = false
+  tileMode: TileMode = 'off'
 ): Promise<SpaceFrameAnalysisResponse> {
   const cleanUrl = baseUrl.replace(/\/+$/, '');
   const form = new FormData();
   form.append('file', file);
   form.append('confidence', String(confidence));
   form.append('model_key', modelKey);
-  form.append('tiled', String(tiled));
+  form.append('tile_mode', tileMode);
+  form.append('tiled', String(tileMode !== 'off'));
 
   const res = await fetch(`${cleanUrl}/api/analyze-frame`, {
     method: 'POST',
@@ -94,7 +96,7 @@ export async function streamAnalyzeVideoOnSpace(
   modelKey: SpaceModelKey = 'dfine-nano',
   sampleFps = 6,
   confidence = 0.35,
-  tiled = false,
+  tileMode: TileMode = 'off',
   onProgress?: (ev: StreamProgressEvent) => void,
   onPartialAnalysis?: (partial: SpaceVideoAnalysisResponse) => void
 ): Promise<SpaceVideoAnalysisResponse> {
@@ -104,7 +106,8 @@ export async function streamAnalyzeVideoOnSpace(
   form.append('sample_fps', String(sampleFps));
   form.append('confidence', String(confidence));
   form.append('model_key', modelKey);
-  form.append('tiled', String(tiled));
+  form.append('tile_mode', tileMode);
+  form.append('tiled', String(tileMode !== 'off'));
 
   const res = await fetch(`${cleanUrl}/api/analyze-video-stream`, {
     method: 'POST',
