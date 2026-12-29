@@ -59,7 +59,7 @@ class SotaPersonDetector:
 
         from transformers import AutoImageProcessor, AutoModelForObjectDetection
 
-        hf_id = os.getenv("DFINE_MODEL_ID", "ustc-community/dfine_n_coco")
+        hf_id = os.getenv("DFINE_MODEL_ID", "ustc-community/dfine-nano-coco")
         self._processor = AutoImageProcessor.from_pretrained(hf_id)
         self._model = AutoModelForObjectDetection.from_pretrained(hf_id).to(self.device)
         self._model.eval()
