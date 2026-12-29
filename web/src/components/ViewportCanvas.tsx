@@ -25,11 +25,13 @@ interface ViewportCanvasProps {
   sourceMode: InputSourceMode;
   inferenceBackend: InferenceBackend;
   videoEl: HTMLVideoElement | null;
+  imageEl: HTMLImageElement | null;
   visionClient: BrowserVisionClient;
   latestDetectionsRef: React.MutableRefObject<Detection[]>;
   spaceAnalysis: SpaceVideoAnalysisResponse | null;
   calibration: HomographyCalibration;
   config: ContactTraceConfig;
+  confidence: number;
   overlays: OverlayOptions;
   paused: boolean;
   simCount: number;
@@ -44,7 +46,11 @@ interface ViewportCanvasProps {
   }) => void;
 }
 
-function pointInPolygon(px: number, py: number, poly: Array<{ x: number; y: number }>): boolean {
+function pointInPolygon(
+  px: number,
+  py: number,
+  poly: Array<{ x: number; y: number }>
+): boolean {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     const xi = poly[i].x;
@@ -52,7 +58,8 @@ function pointInPolygon(px: number, py: number, poly: Array<{ x: number; y: numb
     const xj = poly[j].x;
     const yj = poly[j].y;
     const intersect =
-      yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
     if (intersect) inside = !inside;
   }
   return inside;
@@ -62,11 +69,13 @@ export function ViewportCanvas({
   sourceMode,
   inferenceBackend,
   videoEl,
+  imageEl,
   visionClient,
   latestDetectionsRef,
   spaceAnalysis,
   calibration,
   config,
+  confidence,
   overlays,
   paused,
   simCount,
@@ -84,14 +93,15 @@ export function ViewportCanvas({
   const lastCellsRef = useRef<VoronoiCellData[]>([]);
   const lastTracksRef = useRef<TrackedPerson[]>([]);
 
-  // Keep refs fresh for the 60fps rAF loop without tearing it down
   const propsRef = useRef({
     sourceMode,
     inferenceBackend,
     videoEl,
+    imageEl,
     spaceAnalysis,
     calibration,
     config,
+    confidence,
     overlays,
     paused,
     selectedTrackId,
@@ -102,9 +112,11 @@ export function ViewportCanvas({
     sourceMode,
     inferenceBackend,
     videoEl,
+    imageEl,
     spaceAnalysis,
     calibration,
     config,
+    confidence,
     overlays,
     paused,
     selectedTrackId,
@@ -165,7 +177,6 @@ export function ViewportCanvas({
         return;
       }
 
-      // 1. Render base visual frame (Simulator OR Video/Webcam)
       let tracks: TrackedPerson[] = lastTracksRef.current;
 
       if (p.sourceMode === 'simulation') {
@@ -174,6 +185,16 @@ export function ViewportCanvas({
           contactGraphRef.current.step(tracks, p.paused ? 0 : dtSec);
         }
         simulatorRef.current.renderScene(ctx, width, height, H);
+      } else if (p.sourceMode === 'video' && p.imageEl) {
+        // Static CCTV / street photo inspection mode
+        ctx.fillStyle = '#090a0c';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(p.imageEl, 0, 0, width, height);
+        const dets = latestDetectionsRef.current.filter(
+          (d) => d.score >= p.confidence
+        );
+        tracks = trackerRef.current.update(dets, H, dtSec);
+        contactGraphRef.current.step(tracks, 0.05);
       } else {
         ctx.fillStyle = '#090a0c';
         ctx.fillRect(0, 0, width, height);
@@ -184,7 +205,6 @@ export function ViewportCanvas({
 
           if (!p.paused) {
             if (p.inferenceBackend === 'hf-space' && p.spaceAnalysis) {
-              // Lookup nearest pre-computed SOTA frame from HF Space by video timestamp
               const tSec = vid.currentTime;
               const frames = p.spaceAnalysis.frames;
               if (frames.length > 0) {
@@ -197,11 +217,13 @@ export function ViewportCanvas({
                     best = frames[i];
                   }
                 }
-                tracks = trackerRef.current.update(best.detections, H, dtSec);
+                const filtered = best.detections.filter(
+                  (d) => d.score >= p.confidence
+                );
+                tracks = trackerRef.current.update(filtered, H, dtSec);
               }
-            } else {
-              // Submit frame to WebGPU/WASM worker (non-blocking)
-              visionClient.submitVideoFrame(vid, 0.35, 512);
+            } else if (p.inferenceBackend === 'browser') {
+              visionClient.submitVideoFrame(vid, p.confidence, 512);
               tracks = trackerRef.current.update(
                 latestDetectionsRef.current,
                 H,
@@ -211,13 +233,12 @@ export function ViewportCanvas({
             contactGraphRef.current.step(tracks, dtSec);
           }
         } else {
-          // Empty state message inside viewport
           ctx.fillStyle = '#71717a';
           ctx.font = `${Math.round(14 * dpr)}px "JetBrains Mono", monospace`;
           ctx.textAlign = 'center';
           ctx.fillText(
             p.sourceMode === 'video'
-              ? 'Upload an overhead pedestrian video in the right panel to start SOTA inference'
+              ? 'Loading CCTV stream or select a video/photo in the right panel...'
               : 'Waiting for webcam permission...',
             width * 0.5,
             height * 0.5
@@ -228,7 +249,6 @@ export function ViewportCanvas({
 
       lastTracksRef.current = tracks;
 
-      // 2. Compute metric Voronoi tessellation projected back to image space
       const cells = computeMetricVoronoi(
         tracks,
         H,
@@ -242,7 +262,6 @@ export function ViewportCanvas({
       );
       lastCellsRef.current = cells;
 
-      // Determine active index subject (auto-focus #143 or first available track)
       let activeId = p.selectedTrackId;
       if (activeId === null || !tracks.some((t) => t.id === activeId)) {
         const hero = tracks.find((t) => t.id === 143) ?? tracks[0] ?? null;
@@ -250,9 +269,11 @@ export function ViewportCanvas({
       }
 
       const trace =
-        activeId !== null ? contactGraphRef.current.traceIndexCase(activeId) : null;
+        activeId !== null
+          ? contactGraphRef.current.traceIndexCase(activeId)
+          : null;
 
-      // 3. Render Voronoi Polygons (thin tactical white edges + coral-red focus + amber contacts)
+      // Render Voronoi polygons
       if (p.overlays.showVoronoi) {
         ctx.save();
         for (const cell of cells) {
@@ -276,7 +297,7 @@ export function ViewportCanvas({
             ctx.fillStyle = 'rgba(232, 85, 72, 0.28)';
             ctx.fill();
             ctx.strokeStyle = 'rgba(239, 98, 86, 0.95)';
-            ctx.lineWidth = 1.6 * dpr;
+            ctx.lineWidth = 1.7 * dpr;
           } else if (isFirst) {
             ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
             ctx.fill();
@@ -288,7 +309,7 @@ export function ViewportCanvas({
             ctx.strokeStyle = 'rgba(234, 179, 8, 0.42)';
             ctx.lineWidth = 1.0 * dpr;
           } else {
-            ctx.strokeStyle = 'rgba(240, 242, 245, 0.44)';
+            ctx.strokeStyle = 'rgba(240, 242, 245, 0.48)';
             ctx.lineWidth = 0.95 * dpr;
           }
           ctx.stroke();
@@ -296,7 +317,7 @@ export function ViewportCanvas({
         ctx.restore();
       }
 
-      // 4. Render Active Close-Contact Proximity Vectors
+      // Render active proximity vectors
       if (p.overlays.showContactVectors) {
         const trackMap = new Map<number, TrackedPerson>();
         for (const t of tracks) trackMap.set(t.id, t);
@@ -310,8 +331,7 @@ export function ViewportCanvas({
           const a = trackMap.get(edge.aId);
           const b = trackMap.get(edge.bId);
           if (!a || !b) continue;
-          const involvesFocus =
-            edge.aId === activeId || edge.bId === activeId;
+          const involvesFocus = edge.aId === activeId || edge.bId === activeId;
 
           const ax = a.footImage.x * width;
           const ay = a.footImage.y * height;
@@ -332,7 +352,7 @@ export function ViewportCanvas({
             const mx = (ax + bx) * 0.5;
             const my = (ay + by) * 0.5 - 4 * dpr;
             ctx.setLineDash([]);
-            ctx.fillStyle = 'rgba(9, 10, 12, 0.8)';
+            ctx.fillStyle = 'rgba(9, 10, 12, 0.82)';
             ctx.fillRect(mx - 20 * dpr, my - 9 * dpr, 40 * dpr, 12 * dpr);
             ctx.fillStyle = '#fca5a5';
             ctx.fillText(`${edge.currentDistM.toFixed(2)}m`, mx, my);
@@ -341,10 +361,10 @@ export function ViewportCanvas({
         ctx.restore();
       }
 
-      // 5. Optional Detection Bounding Boxes
+      // Optional detection boxes
       if (p.overlays.showBoxes) {
         ctx.save();
-        ctx.lineWidth = 1 * dpr;
+        ctx.lineWidth = 1.1 * dpr;
         for (const t of tracks) {
           const x = t.bbox.xmin * width;
           const y = t.bbox.ymin * height;
@@ -352,14 +372,14 @@ export function ViewportCanvas({
           const h = (t.bbox.ymax - t.bbox.ymin) * height;
           ctx.strokeStyle =
             t.id === activeId
-              ? 'rgba(232, 90, 79, 0.9)'
-              : 'rgba(148, 163, 184, 0.45)';
+              ? 'rgba(232, 90, 79, 0.95)'
+              : 'rgba(148, 163, 184, 0.55)';
           ctx.strokeRect(x, y, w, h);
         }
         ctx.restore();
       }
 
-      // 6. Render Crisp Monospace Cell Labels (#0143 / 3.77m²)
+      // Cell labels (#0143 / 3.77m²)
       if (p.overlays.showLabels) {
         ctx.save();
         const fontSize = Math.max(9, Math.round(10.5 * dpr));
@@ -381,7 +401,7 @@ export function ViewportCanvas({
             ? '#f06558'
             : isFirst
               ? '#fbbf24'
-              : 'rgba(235, 238, 242, 0.88)';
+              : 'rgba(242, 245, 248, 0.92)';
 
           ctx.fillText(cell.tag, lx, ly - fontSize * 0.58);
           ctx.fillText(`${cell.areaSqM.toFixed(2)}m²`, lx, ly + fontSize * 0.58);
@@ -389,8 +409,8 @@ export function ViewportCanvas({
         ctx.restore();
       }
 
-      // 7. Throttled React HUD state update (~12 Hz so React never bottlenecks 60fps)
-      if (now - lastSnapshotTime > 85) {
+      // Throttled React HUD snapshot (~10 Hz)
+      if (now - lastSnapshotTime > 100) {
         lastSnapshotTime = now;
         const n = cells.length;
         const avgArea =
@@ -400,7 +420,6 @@ export function ViewportCanvas({
         const activeContacts = contactGraphRef.current.getActiveEdges().length;
         const confirmedExposures =
           contactGraphRef.current.getConfirmedEdges().length;
-        // Composite crowd density + contact pressure bar index (0.0 - 10.0)
         const densityRatio =
           n > 0
             ? Math.min(
@@ -410,8 +429,7 @@ export function ViewportCanvas({
               )
             : 0;
 
-        const selectedCell =
-          cells.find((c) => c.trackId === activeId) ?? null;
+        const selectedCell = cells.find((c) => c.trackId === activeId) ?? null;
 
         p.onFrameSnapshot({
           telemetry: {
@@ -441,7 +459,6 @@ export function ViewportCanvas({
     const nx = (e.clientX - rect.left) / rect.width;
     const ny = (e.clientY - rect.top) / rect.height;
 
-    // 1. Check Voronoi cell containment first
     for (const cell of lastCellsRef.current) {
       if (cell.imagePolygon.length >= 3 && pointInPolygon(nx, ny, cell.imagePolygon)) {
         onSelectTrack(cell.trackId);
@@ -449,7 +466,6 @@ export function ViewportCanvas({
       }
     }
 
-    // 2. Fallback to nearest foot-point
     let bestId: number | null = null;
     let bestDist = 0.08;
     for (const t of lastTracksRef.current) {

@@ -1,27 +1,39 @@
+import { useState } from 'react';
 import {
   Activity,
   Camera,
   Cloud,
   Cpu,
   Crosshair,
+  ExternalLink,
   Film,
   Pause,
   Play,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Upload,
+  Video,
 } from 'lucide-react';
-import { BROWSER_MODELS, type BrowserModelId } from '../vision/models';
+import {
+  BROWSER_MODELS,
+  IS_NATIVE_HF_SPACE,
+  type BrowserModelId,
+  type SpaceModelKey,
+  type SpaceModelMeta,
+} from '../vision/models';
 import type { VisionStatus } from '../vision/visionClient';
+import type { StreamProgressEvent } from '../vision/spaceClient';
 import type {
   ContactTraceConfig,
   HomographyCalibration,
   IndexTraceResult,
 } from '../engine/types';
 import { ContactGraphPanel } from './ContactGraphPanel';
+import { ExposureTimeline, type TimelinePoint } from './ExposureTimeline';
 
-export type InputSourceMode = 'simulation' | 'video' | 'webcam';
-export type InferenceBackend = 'browser' | 'hf-space';
+export type InputSourceMode = 'video' | 'simulation' | 'webcam';
+export type InferenceBackend = 'hf-space' | 'browser';
 
 export interface OverlayOptions {
   showVoronoi: boolean;
@@ -35,19 +47,28 @@ interface ControlSidebarProps {
   onSourceModeChange: (mode: InputSourceMode) => void;
   inferenceBackend: InferenceBackend;
   onInferenceBackendChange: (backend: InferenceBackend) => void;
-  modelId: BrowserModelId;
-  onModelChange: (id: BrowserModelId) => void;
+  browserModelId: BrowserModelId;
+  onBrowserModelChange: (id: BrowserModelId) => void;
+  spaceModelKey: SpaceModelKey;
+  onSpaceModelChange: (key: SpaceModelKey) => void;
+  spaceModels: SpaceModelMeta[];
+  confidence: number;
+  onConfidenceChange: (v: number) => void;
   visionStatus: VisionStatus;
   spaceUrl: string;
   onSpaceUrlChange: (url: string) => void;
   spaceHealth: 'unknown' | 'checking' | 'online' | 'offline';
-  spaceModelName: string;
+  spaceDevice: string;
   onCheckSpace: () => void;
-  onUploadVideo: (file: File) => void;
+  onUploadMedia: (file: File) => void;
   onLoadSampleCCTV: () => void;
-  onAnalyzeCurrentOnSpace: () => void;
+  onRunSpaceStream: () => void;
+  onRenderMp4: () => void;
   isAnalyzingSpace: boolean;
-  videoFileName: string | null;
+  isRenderingMp4: boolean;
+  streamProgress: StreamProgressEvent | null;
+  mediaFileName: string | null;
+  mediaIsImage: boolean;
   paused: boolean;
   onTogglePause: () => void;
   onResetSession: () => void;
@@ -61,6 +82,7 @@ interface ControlSidebarProps {
   onToggleCalibrating: () => void;
   overlays: OverlayOptions;
   onOverlaysChange: (patch: Partial<OverlayOptions>) => void;
+  timeline: TimelinePoint[];
   trace: IndexTraceResult | null;
   onSelectTrack: (trackId: number) => void;
   onExportJSON: () => void;
@@ -68,24 +90,35 @@ interface ControlSidebarProps {
 }
 
 export function ControlSidebar(props: ControlSidebarProps) {
+  const [showEndpointInput, setShowEndpointInput] = useState(false);
+
   const {
     sourceMode,
     onSourceModeChange,
     inferenceBackend,
     onInferenceBackendChange,
-    modelId,
-    onModelChange,
+    browserModelId,
+    onBrowserModelChange,
+    spaceModelKey,
+    onSpaceModelChange,
+    spaceModels,
+    confidence,
+    onConfidenceChange,
     visionStatus,
     spaceUrl,
     onSpaceUrlChange,
     spaceHealth,
-    spaceModelName,
+    spaceDevice,
     onCheckSpace,
-    onUploadVideo,
+    onUploadMedia,
     onLoadSampleCCTV,
-    onAnalyzeCurrentOnSpace,
+    onRunSpaceStream,
+    onRenderMp4,
     isAnalyzingSpace,
-    videoFileName,
+    isRenderingMp4,
+    streamProgress,
+    mediaFileName,
+    mediaIsImage,
     paused,
     onTogglePause,
     onResetSession,
@@ -99,50 +132,104 @@ export function ControlSidebar(props: ControlSidebarProps) {
     onToggleCalibrating,
     overlays,
     onOverlaysChange,
+    timeline,
     trace,
     onSelectTrack,
     onExportJSON,
     onExportCSV,
   } = props;
 
+  const activeSpaceModel = spaceModels.find((m) => m.key === spaceModelKey);
+
   return (
-    <aside className="flex h-full w-full sm:w-[340px] flex-col border-l border-zinc-800/90 bg-[#0d0f13] text-zinc-200">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-zinc-800/90 px-4 py-3">
-        <div className="flex items-center gap-2">
-          <span className="h-2.5 w-2.5 rounded-full bg-[#e85a4f] shadow-[0_0_8px_#e85a4f]" />
-          <div>
-            <h1 className="font-mono text-xs font-bold tracking-widest text-white uppercase">
-              Contact-Trace
-            </h1>
-            <p className="font-mono text-[10px] text-zinc-400">
-              SOTA Proxemics & Exposure Engine
-            </p>
+    <aside className="flex h-full w-full sm:w-[356px] flex-col border-l border-zinc-800/90 bg-[#0c0e12] text-zinc-200">
+      {/* Header with Live Native Space Status */}
+      <div className="border-b border-zinc-800/90 px-4 py-3 space-y-2">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <span className="h-2.5 w-2.5 rounded-full bg-[#e85a4f] shadow-[0_0_8px_#e85a4f]" />
+            <div>
+              <h1 className="font-mono text-xs font-bold tracking-widest text-white uppercase">
+                Contact-Trace
+              </h1>
+              <p className="font-mono text-[10px] text-zinc-400">
+                {IS_NATIVE_HF_SPACE
+                  ? 'Hugging Face SOTA Studio'
+                  : 'SOTA Proxemics & Contact Engine'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onTogglePause}
+              title={paused ? 'Resume' : 'Pause'}
+              className="rounded-md border border-zinc-700/80 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors"
+            >
+              {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={onResetSession}
+              title="Reset tracks & contact history"
+              className="rounded-md border border-zinc-700/80 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-1">
+
+        {/* Live Space Connection Strip */}
+        <div className="flex items-center justify-between rounded-md border border-zinc-800/90 bg-zinc-950/70 px-2.5 py-1.5 font-mono text-[10px]">
           <button
             type="button"
-            onClick={onTogglePause}
-            title={paused ? 'Resume' : 'Pause'}
-            className="rounded-md border border-zinc-700/80 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors"
+            onClick={onCheckSpace}
+            className="flex items-center gap-1.5 text-left hover:text-white transition-colors"
+            title="Click to refresh backend status"
           >
-            {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                spaceHealth === 'online'
+                  ? 'bg-emerald-400 shadow-[0_0_6px_#34d399]'
+                  : spaceHealth === 'checking'
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-zinc-500'
+              }`}
+            />
+            <span className="text-zinc-300">
+              {spaceHealth === 'online'
+                ? `HF SPACE • ${spaceDevice.toUpperCase()}`
+                : spaceHealth === 'checking'
+                  ? 'CONNECTING SPACE...'
+                  : 'HF SPACE OFFLINE'}
+            </span>
           </button>
-          <button
-            type="button"
-            onClick={onResetSession}
-            title="Reset tracks & contact history"
-            className="rounded-md border border-zinc-700/80 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </button>
+
+          <div className="flex items-center gap-2 text-zinc-400">
+            <a
+              href={`${spaceUrl.replace(/\/+$/, '')}/docs`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-0.5 hover:text-sky-300 transition-colors"
+            >
+              API <ExternalLink className="h-2.5 w-2.5" />
+            </a>
+            <a
+              href="https://github.com/rafifmalikdzaki/contact-trace"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-0.5 hover:text-white transition-colors"
+            >
+              GitHub <ExternalLink className="h-2.5 w-2.5" />
+            </a>
+          </div>
         </div>
       </div>
 
-      {/* Scrollable Body */}
-      <div className="flex-1 space-y-5 overflow-y-auto px-4 py-3.5">
-        {/* 1. Source Selector */}
+      {/* Scrollable Controls */}
+      <div className="flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
+        {/* 1. Source Stream */}
         <section className="space-y-2">
           <div className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
             Input Stream
@@ -150,8 +237,8 @@ export function ControlSidebar(props: ControlSidebarProps) {
           <div className="grid grid-cols-3 gap-1.5">
             {(
               [
+                { id: 'video', label: 'CCTV / Media', icon: Film },
                 { id: 'simulation', label: 'Sim 60fps', icon: Activity },
-                { id: 'video', label: 'Video', icon: Film },
                 { id: 'webcam', label: 'Webcam', icon: Camera },
               ] as const
             ).map(({ id, label, icon: Icon }) => {
@@ -193,69 +280,61 @@ export function ControlSidebar(props: ControlSidebarProps) {
 
           {sourceMode === 'video' && (
             <div className="space-y-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5">
-              <button
-                type="button"
-                onClick={onLoadSampleCCTV}
-                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[#e85a4f]/50 bg-[#e85a4f]/15 px-3 py-1.5 font-mono text-[11px] font-medium text-red-200 hover:bg-[#e85a4f]/25 transition-colors"
-              >
-                <Film className="h-3.5 w-3.5 text-[#e85a4f]" />
-                <span>Load Real CCTV Sample (PETS 2009)</span>
-              </button>
-
-              <label className="flex cursor-pointer items-center justify-center gap-2 rounded-md border border-dashed border-zinc-700 bg-zinc-950/70 px-3 py-2 font-mono text-[11px] text-zinc-300 hover:border-[#e85a4f]/60 hover:text-white transition-colors">
-                <Upload className="h-3.5 w-3.5 text-zinc-400" />
-                <span className="truncate">
-                  {videoFileName ? videoFileName : 'Or upload custom MP4 / WebM'}
-                </span>
-                <input
-                  type="file"
-                  accept="video/*"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) onUploadVideo(f);
-                  }}
-                />
-              </label>
-
-              {inferenceBackend === 'hf-space' && videoFileName && (
+              <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
-                  disabled={isAnalyzingSpace}
-                  onClick={onAnalyzeCurrentOnSpace}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-md border border-sky-500/50 bg-sky-500/15 px-3 py-1.5 font-mono text-[11px] text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 transition-colors"
+                  onClick={onLoadSampleCCTV}
+                  className="flex items-center justify-center gap-1.5 rounded-md border border-[#e85a4f]/50 bg-[#e85a4f]/15 px-2 py-1.5 font-mono text-[10px] font-medium text-red-200 hover:bg-[#e85a4f]/25 transition-colors"
                 >
-                  <Cloud className="h-3.5 w-3.5" />
-                  <span>
-                    {isAnalyzingSpace
-                      ? 'Analyzing on HF Space...'
-                      : 'Run SOTA Inference on HF Space'}
-                  </span>
+                  <Sparkles className="h-3 w-3 text-[#e85a4f]" />
+                  PETS 2009 CCTV
                 </button>
+                <label className="flex cursor-pointer items-center justify-center gap-1.5 rounded-md border border-dashed border-zinc-700 bg-zinc-950/70 px-2 py-1.5 font-mono text-[10px] text-zinc-300 hover:border-sky-400/60 hover:text-white transition-colors">
+                  <Upload className="h-3 w-3 text-sky-400" />
+                  <span>Video / Photo</span>
+                  <input
+                    type="file"
+                    accept="video/*,image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) onUploadMedia(f);
+                    }}
+                  />
+                </label>
+              </div>
+
+              {mediaFileName && (
+                <div className="flex items-center justify-between font-mono text-[10px] text-zinc-400 px-0.5">
+                  <span className="truncate">{mediaFileName}</span>
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] uppercase text-zinc-300">
+                    {mediaIsImage ? 'IMAGE' : 'VIDEO'}
+                  </span>
+                </div>
               )}
             </div>
           )}
         </section>
 
-        {/* 2. SOTA Vision Backend (shown for Video & Webcam) */}
+        {/* 2. SOTA Model Studio (Video / Photo / Webcam) */}
         {sourceMode !== 'simulation' && (
           <section className="space-y-2">
-            <div className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-              SOTA Vision Inference
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                SOTA Vision Engine
+              </span>
+              {!IS_NATIVE_HF_SPACE && inferenceBackend === 'hf-space' && (
+                <button
+                  type="button"
+                  onClick={() => setShowEndpointInput((v) => !v)}
+                  className="font-mono text-[10px] text-zinc-500 hover:text-zinc-300"
+                >
+                  {showEndpointInput ? 'Hide URL' : 'Endpoint'}
+                </button>
+              )}
             </div>
+
             <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() => onInferenceBackendChange('browser')}
-                className={`flex items-center justify-center gap-1.5 rounded-md border px-2 py-1.5 font-mono text-[10px] transition-colors ${
-                  inferenceBackend === 'browser'
-                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
-                    : 'border-zinc-800 bg-zinc-900/70 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                <Cpu className="h-3.5 w-3.5" />
-                WebGPU / WASM
-              </button>
               <button
                 type="button"
                 disabled={sourceMode === 'webcam'}
@@ -267,26 +346,132 @@ export function ControlSidebar(props: ControlSidebarProps) {
                 }`}
               >
                 <Cloud className="h-3.5 w-3.5" />
-                HF Space Cloud
+                HF Space SOTA
+              </button>
+              <button
+                type="button"
+                onClick={() => onInferenceBackendChange('browser')}
+                className={`flex items-center justify-center gap-1.5 rounded-md border px-2 py-1.5 font-mono text-[10px] transition-colors ${
+                  inferenceBackend === 'browser'
+                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
+                    : 'border-zinc-800 bg-zinc-900/70 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                Browser WebGPU
               </button>
             </div>
 
-            {inferenceBackend === 'browser' ? (
+            {inferenceBackend === 'hf-space' ? (
+              <div className="space-y-2.5 rounded-lg border border-zinc-800 bg-zinc-900/50 p-2.5 font-mono text-[10px]">
+                <select
+                  value={spaceModelKey}
+                  onChange={(e) =>
+                    onSpaceModelChange(e.target.value as SpaceModelKey)
+                  }
+                  className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-[11px] text-white focus:border-sky-500 focus:outline-none"
+                >
+                  {spaceModels.map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.name} • {m.coco_ap} ({m.params})
+                    </option>
+                  ))}
+                </select>
+
+                {activeSpaceModel && (
+                  <p className="text-[10px] leading-relaxed text-zinc-400">
+                    {activeSpaceModel.paper} — {activeSpaceModel.description}
+                  </p>
+                )}
+
+                <div>
+                  <div className="flex justify-between text-zinc-400">
+                    <span>Confidence Threshold</span>
+                    <span className="text-white">{confidence.toFixed(2)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.15}
+                    max={0.85}
+                    step={0.05}
+                    value={confidence}
+                    onChange={(e) => onConfidenceChange(Number(e.target.value))}
+                    className="w-full accent-sky-400"
+                  />
+                </div>
+
+                {showEndpointInput && (
+                  <input
+                    type="url"
+                    value={spaceUrl}
+                    onChange={(e) => onSpaceUrlChange(e.target.value)}
+                    className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[10px] text-zinc-200"
+                  />
+                )}
+
+                {mediaFileName && (
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      disabled={isAnalyzingSpace || isRenderingMp4}
+                      onClick={onRunSpaceStream}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-md border border-sky-500/60 bg-sky-500/20 px-2.5 py-1.5 text-[11px] font-medium text-sky-100 hover:bg-sky-500/30 disabled:opacity-50 transition-colors"
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                      {isAnalyzingSpace
+                        ? streamProgress?.statusMessage || 'Streaming SOTA...'
+                        : mediaIsImage
+                          ? 'Run Live SOTA on Photo'
+                          : 'Stream Live SOTA Analysis'}
+                    </button>
+
+                    {isAnalyzingSpace && streamProgress && (
+                      <div className="space-y-1">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                          <div
+                            className="h-full bg-sky-400 transition-all duration-150"
+                            style={{ width: `${streamProgress.percent}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {!mediaIsImage && (
+                      <button
+                        type="button"
+                        disabled={isRenderingMp4 || isAnalyzingSpace}
+                        onClick={onRenderMp4}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[10px] text-zinc-200 hover:border-[#e85a4f]/60 hover:text-white disabled:opacity-50 transition-colors"
+                      >
+                        <Video className="h-3.5 w-3.5 text-[#e85a4f]" />
+                        {isRenderingMp4
+                          ? 'Rendering Annotated H.264 MP4...'
+                          : 'Render & Download Annotated MP4'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
               <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/50 p-2.5">
                 <select
-                  value={modelId}
-                  onChange={(e) => onModelChange(e.target.value as BrowserModelId)}
-                  className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 font-mono text-[11px] text-white focus:border-[#e85a4f] focus:outline-none"
+                  value={browserModelId}
+                  onChange={(e) =>
+                    onBrowserModelChange(e.target.value as BrowserModelId)
+                  }
+                  className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 font-mono text-[11px] text-white focus:border-emerald-500 focus:outline-none"
                 >
                   {BROWSER_MODELS.map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.name} ({m.paper})
+                      {m.name} • {m.cocoAp} ({m.paper})
                     </option>
                   ))}
                 </select>
                 <div className="space-y-1 font-mono text-[10px]">
                   <div className="flex items-center justify-between text-zinc-400">
-                    <span className="truncate">{visionStatus.message || 'Idle'}</span>
+                    <span className="truncate">
+                      {visionStatus.message || 'Idle'}
+                    </span>
                     {visionStatus.device && (
                       <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300 uppercase">
                         {visionStatus.device}
@@ -296,46 +481,11 @@ export function ControlSidebar(props: ControlSidebarProps) {
                   {visionStatus.state === 'loading' && (
                     <div className="h-1 w-full overflow-hidden rounded-full bg-zinc-800">
                       <div
-                        className="h-full bg-[#e85a4f] transition-all duration-200"
+                        className="h-full bg-emerald-400 transition-all duration-200"
                         style={{ width: `${visionStatus.progress}%` }}
                       />
                     </div>
                   )}
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-900/50 p-2.5 font-mono text-[10px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-zinc-400">HF Space Endpoint</span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 uppercase ${
-                      spaceHealth === 'online'
-                        ? 'bg-emerald-500/15 text-emerald-300'
-                        : spaceHealth === 'offline'
-                          ? 'bg-red-500/15 text-red-300'
-                          : 'bg-zinc-800 text-zinc-400'
-                    }`}
-                  >
-                    {spaceHealth}
-                  </span>
-                </div>
-                <input
-                  type="url"
-                  value={spaceUrl}
-                  onChange={(e) => onSpaceUrlChange(e.target.value)}
-                  className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[10px] text-zinc-200 focus:border-sky-500 focus:outline-none"
-                />
-                <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-zinc-400">
-                    {spaceModelName || 'RF-DETR / D-FINE + ByteTrack'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={onCheckSpace}
-                    className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-zinc-200 hover:bg-zinc-700"
-                  >
-                    Ping
-                  </button>
                 </div>
               </div>
             )}
@@ -343,7 +493,7 @@ export function ControlSidebar(props: ControlSidebarProps) {
         )}
 
         {/* 3. Homography & Proxemics Controls */}
-        <section className="space-y-2.5">
+        <section className="space-y-2">
           <div className="flex items-center justify-between">
             <span className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
               <SlidersHorizontal className="h-3 w-3" />
@@ -404,7 +554,7 @@ export function ControlSidebar(props: ControlSidebarProps) {
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-2 pt-1">
+            <div className="grid grid-cols-2 gap-2 pt-0.5">
               <label className="space-y-0.5 text-[10px] text-zinc-400">
                 <span>Plane Width (m)</span>
                 <input
@@ -439,8 +589,7 @@ export function ControlSidebar(props: ControlSidebarProps) {
               </label>
             </div>
 
-            {/* Layer Toggles */}
-            <div className="grid grid-cols-2 gap-1.5 pt-1 text-[10px]">
+            <div className="grid grid-cols-2 gap-1.5 pt-0.5 text-[10px]">
               {(
                 [
                   ['showVoronoi', 'Voronoi Mesh'],
@@ -466,7 +615,12 @@ export function ControlSidebar(props: ControlSidebarProps) {
           </div>
         </section>
 
-        {/* 4. Live Contact Tracing Network & Exports */}
+        {/* 4. Live Exposure Timeline */}
+        <section>
+          <ExposureTimeline history={timeline} />
+        </section>
+
+        {/* 5. Live Contact Tracing Network & Exports */}
         <section>
           <ContactGraphPanel
             trace={trace}

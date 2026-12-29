@@ -3,6 +3,12 @@ export type BrowserModelId =
   | 'onnx-community/rfdetr_medium-ONNX'
   | 'onnx-community/rtdetr_r18vd_coco_o365';
 
+export type SpaceModelKey =
+  | 'dfine-nano'
+  | 'dfine-small'
+  | 'rtdetr-v2-r18'
+  | 'rfdetr-base';
+
 export interface ModelSpec {
   id: BrowserModelId;
   name: string;
@@ -11,6 +17,17 @@ export interface ModelSpec {
   cocoAp: string;
   description: string;
   dtype: 'fp32' | 'fp16' | 'q8';
+}
+
+export interface SpaceModelMeta {
+  key: SpaceModelKey;
+  name: string;
+  hf_id: string;
+  paper: string;
+  params: string;
+  coco_ap: string;
+  description: string;
+  loaded?: boolean;
 }
 
 export const BROWSER_MODELS: ModelSpec[] = [
@@ -46,7 +63,49 @@ export const BROWSER_MODELS: ModelSpec[] = [
   },
 ];
 
-export const DEFAULT_HF_SPACE_URL =
-  typeof window !== 'undefined' && window.location.hostname.endsWith('.hf.space')
-    ? window.location.origin
-    : 'https://pytholove-contact-trace-api.hf.space';
+export const DEFAULT_SPACE_MODELS: SpaceModelMeta[] = [
+  {
+    key: 'dfine-nano',
+    name: 'D-FINE Nano',
+    hf_id: 'ustc-community/dfine-nano-coco',
+    paper: 'ICLR 2025 Spotlight',
+    params: '3.8M',
+    coco_ap: '42.8 AP',
+    description: 'Fastest NMS-free transformer on CPU/GPU.',
+  },
+  {
+    key: 'dfine-small',
+    name: 'D-FINE Small O365',
+    hf_id: 'ustc-community/dfine-small-obj2coco',
+    paper: 'ICLR 2025 + O365',
+    params: '10.2M',
+    coco_ap: '48.5 AP',
+    description: 'Higher recall in dense overhead crowds.',
+  },
+  {
+    key: 'rtdetr-v2-r18',
+    name: 'RT-DETRv2 R18',
+    hf_id: 'PekingU/rtdetr_v2_r18vd',
+    paper: 'RT-DETRv2',
+    params: '20.0M',
+    coco_ap: '47.9 AP',
+    description: 'Multi-scale deformable attention DETR.',
+  },
+  {
+    key: 'rfdetr-base',
+    name: 'RF-DETR Base',
+    hf_id: 'roboflow/rf-detr-base',
+    paper: 'ICLR 2026 (DINOv2)',
+    params: '29.0M',
+    coco_ap: '53.3 AP',
+    description: 'DINOv2-backed NAS transformer.',
+  },
+];
+
+export const IS_NATIVE_HF_SPACE =
+  typeof window !== 'undefined' &&
+  window.location.hostname.endsWith('.hf.space');
+
+export const DEFAULT_HF_SPACE_URL = IS_NATIVE_HF_SPACE
+  ? window.location.origin
+  : 'https://pytholove-contact-trace-api.hf.space';

@@ -16,13 +16,20 @@ import type {
 import {
   BROWSER_MODELS,
   DEFAULT_HF_SPACE_URL,
+  DEFAULT_SPACE_MODELS,
+  IS_NATIVE_HF_SPACE,
   type BrowserModelId,
+  type SpaceModelKey,
+  type SpaceModelMeta,
 } from './vision/models';
 import { BrowserVisionClient, type VisionStatus } from './vision/visionClient';
 import {
-  analyzeVideoOnSpace,
+  analyzeImageOnSpace,
   checkSpaceHealth,
+  renderAnnotatedMp4OnSpace,
+  streamAnalyzeVideoOnSpace,
   type SpaceVideoAnalysisResponse,
+  type StreamProgressEvent,
 } from './vision/spaceClient';
 import { HudOverlay } from './components/HudOverlay';
 import { CalibrationOverlay } from './components/CalibrationOverlay';
@@ -33,9 +40,9 @@ import {
   type OverlayOptions,
 } from './components/ControlSidebar';
 import { ViewportCanvas } from './components/ViewportCanvas';
+import type { TimelinePoint } from './components/ExposureTimeline';
 
-function downloadText(filename: string, content: string, mime: string): void {
-  const blob = new Blob([content], { type: mime });
+function downloadBlob(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -44,35 +51,55 @@ function downloadText(filename: string, content: string, mime: string): void {
   URL.revokeObjectURL(url);
 }
 
+function downloadText(filename: string, content: string, mime: string): void {
+  downloadBlob(filename, new Blob([content], { type: mime }));
+}
+
 export function App() {
-  const [sourceMode, setSourceMode] = useState<InputSourceMode>('simulation');
-  const [inferenceBackend, setInferenceBackend] =
-    useState<InferenceBackend>('browser');
-  const [modelId, setModelId] = useState<BrowserModelId>(
+  // On Hugging Face Spaces, launch directly into real PETS 2009 CCTV + native Space SOTA
+  const [sourceMode, setSourceMode] = useState<InputSourceMode>(
+    IS_NATIVE_HF_SPACE ? 'video' : 'simulation'
+  );
+  const [inferenceBackend, setInferenceBackend] = useState<InferenceBackend>(
+    IS_NATIVE_HF_SPACE ? 'hf-space' : 'hf-space'
+  );
+  const [browserModelId, setBrowserModelId] = useState<BrowserModelId>(
     'onnx-community/dfine_n_coco-ONNX'
   );
+  const [spaceModelKey, setSpaceModelKey] =
+    useState<SpaceModelKey>('dfine-nano');
+  const [spaceModels, setSpaceModels] =
+    useState<SpaceModelMeta[]>(DEFAULT_SPACE_MODELS);
+  const [confidence, setConfidence] = useState<number>(0.35);
+
   const [visionStatus, setVisionStatus] = useState<VisionStatus>({
     state: 'idle',
     progress: 0,
-    message: 'Select Video or Webcam to load SOTA weights',
+    message: 'Select Browser WebGPU to load client-side ONNX weights',
   });
   const [inferenceMs, setInferenceMs] = useState<number | null>(null);
 
-  // Hugging Face Space state
+  // Hugging Face Space native state
   const [spaceUrl, setSpaceUrl] = useState<string>(DEFAULT_HF_SPACE_URL);
   const [spaceHealth, setSpaceHealth] = useState<
     'unknown' | 'checking' | 'online' | 'offline'
-  >('unknown');
-  const [spaceModelName, setSpaceModelName] = useState<string>('');
+  >('checking');
+  const [spaceDevice, setSpaceDevice] = useState<string>('cpu');
+  const [spaceModelLabel, setSpaceModelLabel] = useState<string>('D-FINE Nano');
   const [spaceAnalysis, setSpaceAnalysis] =
     useState<SpaceVideoAnalysisResponse | null>(null);
   const [isAnalyzingSpace, setIsAnalyzingSpace] = useState(false);
+  const [isRenderingMp4, setIsRenderingMp4] = useState(false);
+  const [streamProgress, setStreamProgress] =
+    useState<StreamProgressEvent | null>(null);
 
   // Media & playback state
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const currentVideoFileRef = useRef<File | null>(null);
+  const currentMediaFileRef = useRef<File | null>(null);
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
-  const [videoFileName, setVideoFileName] = useState<string | null>(null);
+  const [imageEl, setImageEl] = useState<HTMLImageElement | null>(null);
+  const [mediaFileName, setMediaFileName] = useState<string | null>(null);
+  const [mediaIsImage, setMediaIsImage] = useState(false);
   const [paused, setPaused] = useState(false);
   const [simCount, setSimCount] = useState(48);
   const [resetCounter, setResetCounter] = useState(0);
@@ -80,7 +107,7 @@ export function App() {
 
   // Geometry & contact tracing configuration
   const [calibration, setCalibration] = useState<HomographyCalibration>(() =>
-    createDefaultCalibration()
+    IS_NATIVE_HF_SPACE ? createPets2009Calibration() : createDefaultCalibration()
   );
   const [calibrating, setCalibrating] = useState(false);
   const [config, setConfig] = useState<ContactTraceConfig>(
@@ -93,7 +120,7 @@ export function App() {
     showBoxes: false,
   });
 
-  // Live telemetry & focus subject
+  // Live telemetry & exposure timeline
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(143);
   const [telemetry, setTelemetry] = useState<CrowdTelemetry>({
     population: 0,
@@ -107,6 +134,8 @@ export function App() {
   });
   const [selectedCell, setSelectedCell] = useState<VoronoiCellData | null>(null);
   const [trace, setTrace] = useState<IndexTraceResult | null>(null);
+  const [timeline, setTimeline] = useState<TimelinePoint[]>([]);
+  const lastTimelineSampleRef = useRef<number>(0);
 
   const contactGraphRef = useRef<ContactGraphEngine>(
     new ContactGraphEngine(DEFAULT_CONTACT_CONFIG)
@@ -130,13 +159,37 @@ export function App() {
     };
   }, []);
 
-  // Load browser SOTA model automatically when entering Video/Webcam + browser backend
+  // Auto-ping HF Space on mount so native status & model list populate immediately
+  const handleCheckSpace = useCallback(async () => {
+    setSpaceHealth('checking');
+    try {
+      const res = await checkSpaceHealth(spaceUrl);
+      setSpaceHealth('online');
+      setSpaceDevice(res.device || 'cpu');
+      setSpaceModelLabel(res.model);
+      if (res.models && res.models.length > 0) {
+        setSpaceModels(res.models);
+      }
+    } catch {
+      setSpaceHealth('offline');
+    }
+  }, [spaceUrl]);
+
+  useEffect(() => {
+    void handleCheckSpace();
+  }, [handleCheckSpace]);
+
+  // Load browser SOTA model when entering browser inference backend
   useEffect(() => {
     if (sourceMode !== 'simulation' && inferenceBackend === 'browser') {
-      const spec = BROWSER_MODELS.find((m) => m.id === modelId);
-      visionClientRef.current?.loadModel(modelId, spec?.dtype ?? 'fp32', true);
+      const spec = BROWSER_MODELS.find((m) => m.id === browserModelId);
+      visionClientRef.current?.loadModel(
+        browserModelId,
+        spec?.dtype ?? 'fp32',
+        true
+      );
     }
-  }, [sourceMode, inferenceBackend, modelId]);
+  }, [sourceMode, inferenceBackend, browserModelId]);
 
   // Manage webcam lifecycle
   useEffect(() => {
@@ -176,26 +229,44 @@ export function App() {
     };
   }, [sourceMode]);
 
-  const handleCheckSpace = useCallback(async () => {
-    setSpaceHealth('checking');
-    try {
-      const res = await checkSpaceHealth(spaceUrl);
-      setSpaceHealth('online');
-      setSpaceModelName(`${res.model} (${res.device})`);
-    } catch {
-      setSpaceHealth('offline');
-      setSpaceModelName('');
-    }
-  }, [spaceUrl]);
-
-  const runSpaceInferenceForFile = useCallback(
-    async (file: File, cal: HomographyCalibration) => {
+  const runLiveSpaceInference = useCallback(
+    async (file: File, isImg: boolean, key: SpaceModelKey) => {
       setIsAnalyzingSpace(true);
+      setStreamProgress({
+        statusMessage: `Connecting to ${key}...`,
+        processed: 0,
+        total: 1,
+        percent: 5,
+        lastCount: 0,
+        lastInferenceMs: 0,
+      });
       try {
-        const result = await analyzeVideoOnSpace(spaceUrl, file, cal, 6, 0.35);
-        setSpaceAnalysis(result);
-        setSpaceHealth('online');
-        setSpaceModelName(result.model);
+        if (isImg) {
+          const res = await analyzeImageOnSpace(spaceUrl, file, key, confidence);
+          latestDetectionsRef.current = res.detections;
+          setInferenceMs(res.inferenceMs);
+          setSpaceModelLabel(res.model);
+          setSpaceHealth('online');
+        } else {
+          const res = await streamAnalyzeVideoOnSpace(
+            spaceUrl,
+            file,
+            key,
+            6,
+            confidence,
+            (ev) => {
+              setStreamProgress(ev);
+              if (ev.lastInferenceMs > 0) setInferenceMs(ev.lastInferenceMs);
+            },
+            (partial) => {
+              setSpaceAnalysis(partial);
+              setSpaceModelLabel(partial.model);
+            }
+          );
+          setSpaceAnalysis(res);
+          setSpaceModelLabel(res.model);
+          setSpaceHealth('online');
+        }
       } catch (err) {
         setSpaceHealth('offline');
         setVisionStatus({
@@ -206,42 +277,22 @@ export function App() {
         });
       } finally {
         setIsAnalyzingSpace(false);
+        setStreamProgress(null);
       }
     },
-    [spaceUrl]
+    [confidence, spaceUrl]
   );
 
-  const handleUploadVideo = useCallback(
-    async (file: File) => {
-      currentVideoFileRef.current = file;
-      setVideoFileName(file.name);
-      setSpaceAnalysis(null);
-      setResetCounter((c) => c + 1);
-
-      const url = URL.createObjectURL(file);
-      const vid = videoRef.current;
-      if (vid) {
-        vid.srcObject = null;
-        vid.src = url;
-        vid.loop = true;
-        vid.muted = true;
-        vid.play().catch(() => {});
-        setVideoEl(vid);
-      }
-
-      if (inferenceBackend === 'hf-space') {
-        await runSpaceInferenceForFile(file, calibration);
-      }
-    },
-    [calibration, inferenceBackend, runSpaceInferenceForFile]
-  );
-
+  // Instant Real PETS 2009 CCTV sample (loads bundled real D-FINE tracks immediately!)
   const handleLoadSampleCCTV = useCallback(async () => {
     const sampleCal = createPets2009Calibration();
     setCalibration(sampleCal);
-    setSpaceAnalysis(null);
+    setSourceMode('video');
+    setImageEl(null);
+    setMediaIsImage(false);
+    setMediaFileName('cctv-plaza.mp4 (PETS 2009)');
     setResetCounter((c) => c + 1);
-    setVideoFileName('cctv-plaza.mp4 (PETS 2009)');
+    setTimeline([]);
 
     const sampleUrl = './samples/cctv-plaza.mp4';
     const vid = videoRef.current;
@@ -254,50 +305,133 @@ export function App() {
       setVideoEl(vid);
     }
 
+    // Load pre-computed real D-FINE detections immediately (0ms wait)
+    try {
+      const jsonResp = await fetch('./samples/cctv-plaza-dfine.json');
+      if (jsonResp.ok) {
+        const cached = (await jsonResp.json()) as SpaceVideoAnalysisResponse;
+        setSpaceAnalysis(cached);
+        setSpaceModelLabel(cached.model);
+      }
+    } catch {
+      // Fallback gracefully if precomputed JSON unavailable
+    }
+
+    // Also stage File blob so user can re-run live with another model or export MP4
     try {
       const resp = await fetch(sampleUrl);
       const blob = await resp.blob();
-      const file = new File([blob], 'cctv-plaza.mp4', { type: 'video/mp4' });
-      currentVideoFileRef.current = file;
-      if (inferenceBackend === 'hf-space') {
-        await runSpaceInferenceForFile(file, sampleCal);
-      }
+      currentMediaFileRef.current = new File([blob], 'cctv-plaza.mp4', {
+        type: 'video/mp4',
+      });
     } catch {
-      // Sample still plays locally even if fetch-to-File fails
+      // Ignore
     }
-  }, [inferenceBackend, runSpaceInferenceForFile]);
+  }, []);
 
-  const handleAnalyzeCurrentOnSpace = useCallback(async () => {
-    const file = currentVideoFileRef.current;
+  // Auto-load real PETS 2009 CCTV immediately when opened natively on Hugging Face Spaces
+  const didAutoLoadSpaceSample = useRef(false);
+  useEffect(() => {
+    if (IS_NATIVE_HF_SPACE && !didAutoLoadSpaceSample.current) {
+      didAutoLoadSpaceSample.current = true;
+      void handleLoadSampleCCTV();
+    }
+  }, [handleLoadSampleCCTV]);
+
+  const handleUploadMedia = useCallback(
+    async (file: File) => {
+      const isImg = file.type.startsWith('image/');
+      currentMediaFileRef.current = file;
+      setMediaFileName(file.name);
+      setMediaIsImage(isImg);
+      setSpaceAnalysis(null);
+      setResetCounter((c) => c + 1);
+      setTimeline([]);
+
+      const url = URL.createObjectURL(file);
+      if (isImg) {
+        const img = new Image();
+        img.onload = () => {
+          setImageEl(img);
+          setVideoEl(null);
+        };
+        img.src = url;
+        setCalibration(createDefaultCalibration());
+      } else {
+        setImageEl(null);
+        const vid = videoRef.current;
+        if (vid) {
+          vid.srcObject = null;
+          vid.src = url;
+          vid.loop = true;
+          vid.muted = true;
+          vid.play().catch(() => {});
+          setVideoEl(vid);
+        }
+      }
+
+      if (inferenceBackend === 'hf-space') {
+        await runLiveSpaceInference(file, isImg, spaceModelKey);
+      }
+    },
+    [inferenceBackend, runLiveSpaceInference, spaceModelKey]
+  );
+
+  const handleRunSpaceStream = useCallback(async () => {
+    const file = currentMediaFileRef.current;
     if (!file) return;
-    await runSpaceInferenceForFile(file, calibration);
-  }, [calibration, runSpaceInferenceForFile]);
+    await runLiveSpaceInference(file, mediaIsImage, spaceModelKey);
+  }, [mediaIsImage, runLiveSpaceInference, spaceModelKey]);
+
+  const handleRenderMp4 = useCallback(async () => {
+    const file = currentMediaFileRef.current;
+    if (!file || mediaIsImage) return;
+    setIsRenderingMp4(true);
+    try {
+      const blob = await renderAnnotatedMp4OnSpace(
+        spaceUrl,
+        file,
+        calibration,
+        config,
+        spaceModelKey,
+        confidence
+      );
+      downloadBlob('contact-trace-annotated.mp4', blob);
+    } catch (err) {
+      setVisionStatus({
+        state: 'error',
+        progress: 0,
+        message: err instanceof Error ? err.message : 'MP4 render failed',
+      });
+    } finally {
+      setIsRenderingMp4(false);
+    }
+  }, [calibration, confidence, config, mediaIsImage, spaceModelKey, spaceUrl]);
 
   const handleTogglePause = useCallback(() => {
     setPaused((prev) => {
       const next = !prev;
       const vid = videoRef.current;
-      if (vid && sourceMode === 'video') {
+      if (vid && sourceMode === 'video' && !mediaIsImage) {
         if (next) vid.pause();
         else vid.play().catch(() => {});
       }
       return next;
     });
-  }, [sourceMode]);
+  }, [mediaIsImage, sourceMode]);
 
   const engineBadge =
     sourceMode === 'simulation'
       ? 'SIMULATOR • SOCIAL-FORCE'
       : inferenceBackend === 'hf-space'
-        ? `HF SPACE • ${spaceModelName || 'RF-DETR / D-FINE'}`
+        ? `HF SPACE • ${spaceModelLabel.toUpperCase()}`
         : `${
-            BROWSER_MODELS.find((m) => m.id === modelId)?.name.toUpperCase() ??
+            BROWSER_MODELS.find((m) => m.id === browserModelId)?.name.toUpperCase() ??
             'D-FINE'
           } • ${(visionStatus.device ?? 'WEBGPU').toUpperCase()}`;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#090a0c]">
-      {/* Hidden video element powering Canvas frames for Video & Webcam modes */}
+    <div className="flex h-[100dvh] w-screen overflow-hidden bg-[#090a0c]">
       <video ref={videoRef} playsInline muted className="hidden" />
 
       {/* Main Tactical Viewport */}
@@ -306,11 +440,13 @@ export function App() {
           sourceMode={sourceMode}
           inferenceBackend={inferenceBackend}
           videoEl={videoEl}
+          imageEl={imageEl}
           visionClient={visionClientRef.current}
           latestDetectionsRef={latestDetectionsRef}
           spaceAnalysis={spaceAnalysis}
           calibration={calibration}
           config={config}
+          confidence={confidence}
           overlays={overlays}
           paused={paused}
           simCount={simCount}
@@ -322,6 +458,17 @@ export function App() {
             setTelemetry(t);
             setSelectedCell(sc);
             setTrace(tr);
+            const now = performance.now();
+            if (now - lastTimelineSampleRef.current > 450) {
+              lastTimelineSampleRef.current = now;
+              setTimeline((prev) => {
+                const next = [
+                  ...prev,
+                  { contacts: t.activeContacts, barIndex: t.barIndex },
+                ];
+                return next.length > 56 ? next.slice(next.length - 56) : next;
+              });
+            }
           }}
         />
 
@@ -340,7 +487,6 @@ export function App() {
           />
         )}
 
-        {/* Sidebar Collapse/Expand Floating Toggle */}
         <button
           type="button"
           onClick={() => setSidebarOpen((v) => !v)}
@@ -355,7 +501,6 @@ export function App() {
         </button>
       </main>
 
-      {/* Right Control & Contact Graph Drawer */}
       {sidebarOpen && (
         <ControlSidebar
           sourceMode={sourceMode}
@@ -363,26 +508,46 @@ export function App() {
             setSourceMode(mode);
             setPaused(false);
             setResetCounter((c) => c + 1);
-            if (mode === 'webcam') setInferenceBackend('browser');
+            setTimeline([]);
+            if (mode === 'webcam') {
+              setInferenceBackend('browser');
+              setCalibration(createDefaultCalibration());
+            } else if (mode === 'simulation') {
+              setCalibration(createDefaultCalibration());
+            } else if (mode === 'video' && !mediaFileName) {
+              void handleLoadSampleCCTV();
+            }
           }}
           inferenceBackend={inferenceBackend}
           onInferenceBackendChange={setInferenceBackend}
-          modelId={modelId}
-          onModelChange={setModelId}
+          browserModelId={browserModelId}
+          onBrowserModelChange={setBrowserModelId}
+          spaceModelKey={spaceModelKey}
+          onSpaceModelChange={setSpaceModelKey}
+          spaceModels={spaceModels}
+          confidence={confidence}
+          onConfidenceChange={setConfidence}
           visionStatus={visionStatus}
           spaceUrl={spaceUrl}
           onSpaceUrlChange={setSpaceUrl}
           spaceHealth={spaceHealth}
-          spaceModelName={spaceModelName}
+          spaceDevice={spaceDevice}
           onCheckSpace={handleCheckSpace}
-          onUploadVideo={handleUploadVideo}
+          onUploadMedia={handleUploadMedia}
           onLoadSampleCCTV={handleLoadSampleCCTV}
-          onAnalyzeCurrentOnSpace={handleAnalyzeCurrentOnSpace}
+          onRunSpaceStream={handleRunSpaceStream}
+          onRenderMp4={handleRenderMp4}
           isAnalyzingSpace={isAnalyzingSpace}
-          videoFileName={videoFileName}
+          isRenderingMp4={isRenderingMp4}
+          streamProgress={streamProgress}
+          mediaFileName={mediaFileName}
+          mediaIsImage={mediaIsImage}
           paused={paused}
           onTogglePause={handleTogglePause}
-          onResetSession={() => setResetCounter((c) => c + 1)}
+          onResetSession={() => {
+            setResetCounter((c) => c + 1);
+            setTimeline([]);
+          }}
           simCount={simCount}
           onSimCountChange={setSimCount}
           config={config}
@@ -397,6 +562,7 @@ export function App() {
           onOverlaysChange={(patch) =>
             setOverlays((prev) => ({ ...prev, ...patch }))
           }
+          timeline={timeline}
           trace={trace}
           onSelectTrack={setSelectedTrackId}
           onExportJSON={() =>
