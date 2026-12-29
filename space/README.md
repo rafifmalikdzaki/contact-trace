@@ -8,7 +8,7 @@ app_port: 7860
 fullWidth: true
 pinned: false
 license: mit
-short_description: SOTA RF-DETR & D-FINE pedestrian Voronoi contact tracing web app
+short_description: SOTA RF-DETR & D-FINE Voronoi contact tracing web app
 ---
 
 # Contact-Trace — SOTA Spatial Proxemics & Contact Tracing
