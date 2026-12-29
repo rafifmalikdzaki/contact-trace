@@ -140,6 +140,15 @@ export class ContactGraphEngine {
         this.activeKeys.delete(key);
       }
     }
+
+    // Periodic bounded-memory GC: prune stale transient sub-0.3s noise pairs
+    if (this.edges.size > 4000) {
+      for (const [key, edge] of this.edges.entries()) {
+        if (!edge.active && edge.durationSec < 0.3 && nowSec - edge.lastContactSec > 20) {
+          this.edges.delete(key);
+        }
+      }
+    }
   }
 
   public getAllEdges(): ContactEdge[] {

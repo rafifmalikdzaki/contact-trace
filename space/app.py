@@ -387,6 +387,7 @@ async def render_video(
     distance_threshold_m: float = Form(2.0),
     max_voronoi_radius_m: float = Form(3.6),
     model_key: str = Form(DEFAULT_MODEL_KEY),
+    tile_mode: str = Form("off"),
 ) -> FileResponse:
     """Renders and returns a downloadable H.264 MP4 with Voronoi mesh & Tactical HUD."""
     raw = await file.read()
@@ -417,6 +418,7 @@ async def render_video(
             max_voronoi_radius_m=max_voronoi_radius_m,
             sample_fps=sample_fps,
             max_frames=120,
+            tile_mode=tile_mode,
         )
     except Exception as exc:
         in_path.unlink(missing_ok=True)

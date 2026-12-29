@@ -1,9 +1,9 @@
-"""Spatio-temporal epidemiological contact tracing graph (Python engine)."""
+"""O(N) Spatial-Hash spatio-temporal epidemiological contact tracing graph (Python engine)."""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from typing import Dict, List, Set, Tuple
 
 
@@ -27,7 +27,7 @@ class ContactRecord:
 
 
 class ContactTracer:
-    """Tracks pairwise metric close contacts, exposure duration, and 2-hop chains."""
+    """Tracks pairwise metric close contacts via O(N) spatial hashing and 2-hop BFS."""
 
     def __init__(
         self,
@@ -40,54 +40,85 @@ class ContactTracer:
         self.occlusion_grace_sec = occlusion_grace_sec
         self.elapsed_sec = 0.0
         self._edges: Dict[Tuple[int, int], ContactRecord] = {}
+        self._active_keys: Set[Tuple[int, int]] = set()
 
     def step(self, world_tracks: List[Tuple[int, float, float]], dt_sec: float) -> None:
-        """Advance contact graph with [(track_id, world_x_m, world_y_m), ...]."""
+        """Advance contact graph with [(track_id, world_x_m, world_y_m), ...] in O(N * k)."""
         dt = max(0.0, min(1.0, dt_sec))
         self.elapsed_sec += dt
-        decay = max(0.5, self.distance_threshold_m * 0.5)
+        thresh = self.distance_threshold_m
+        thresh_sq = thresh * thresh
+        inv_cell = 1.0 / max(0.5, thresh)
+        decay = max(0.5, thresh * 0.5)
         seen: Set[Tuple[int, int]] = set()
 
-        n = len(world_tracks)
-        for i in range(n):
-            id_a, ax, ay = world_tracks[i]
-            for j in range(i + 1, n):
-                id_b, bx, by = world_tracks[j]
-                key = (min(id_a, id_b), max(id_a, id_b))
-                dist = math.hypot(ax - bx, ay - by)
-                rec = self._edges.get(key)
+        grid: Dict[Tuple[int, int], List[Tuple[int, float, float]]] = {}
+        for item in world_tracks:
+            _, x, y = item
+            cell = (int(math.floor(x * inv_cell)), int(math.floor(y * inv_cell)))
+            grid.setdefault(cell, []).append(item)
 
-                if dist <= self.distance_threshold_m:
-                    seen.add(key)
-                    exp_delta = math.exp(-dist / decay) * dt
-                    if rec is None:
-                        self._edges[key] = ContactRecord(
-                            a_id=key[0],
-                            b_id=key[1],
-                            active=True,
-                            current_dist_m=dist,
-                            min_dist_m=dist,
-                            duration_sec=dt,
-                            exposure_score=exp_delta,
-                            first_contact_sec=self.elapsed_sec,
-                            last_contact_sec=self.elapsed_sec,
-                        )
-                    else:
-                        rec.active = True
-                        rec.current_dist_m = dist
-                        rec.min_dist_m = min(rec.min_dist_m, dist)
-                        rec.duration_sec += dt
-                        rec.exposure_score += exp_delta
-                        rec.last_contact_sec = self.elapsed_sec
-                elif rec is not None:
-                    rec.current_dist_m = dist
-                    if self.elapsed_sec - rec.last_contact_sec > self.occlusion_grace_sec:
-                        rec.active = False
+        for id_a, ax, ay in world_tracks:
+            cx = int(math.floor(ax * inv_cell))
+            cy = int(math.floor(ay * inv_cell))
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    bucket = grid.get((cx + dx, cy + dy))
+                    if not bucket:
+                        continue
+                    for id_b, bx, by in bucket:
+                        if id_b <= id_a:
+                            continue
+                        ddx = ax - bx
+                        ddy = ay - by
+                        dist_sq = ddx * ddx + ddy * ddy
+                        if dist_sq > thresh_sq:
+                            continue
+                        dist = math.sqrt(dist_sq)
+                        key = (id_a, id_b)
+                        seen.add(key)
+                        exp_delta = math.exp(-dist / decay) * dt
+                        rec = self._edges.get(key)
+                        if rec is None:
+                            self._edges[key] = ContactRecord(
+                                a_id=id_a,
+                                b_id=id_b,
+                                active=True,
+                                current_dist_m=dist,
+                                min_dist_m=dist,
+                                duration_sec=dt,
+                                exposure_score=exp_delta,
+                                first_contact_sec=self.elapsed_sec,
+                                last_contact_sec=self.elapsed_sec,
+                            )
+                        else:
+                            rec.active = True
+                            rec.current_dist_m = dist
+                            if dist < rec.min_dist_m:
+                                rec.min_dist_m = dist
+                            rec.duration_sec += dt
+                            rec.exposure_score += exp_delta
+                            rec.last_contact_sec = self.elapsed_sec
+                        self._active_keys.add(key)
 
-        for key, rec in self._edges.items():
-            if key not in seen and rec.active:
-                if self.elapsed_sec - rec.last_contact_sec > self.occlusion_grace_sec:
+        stale: List[Tuple[int, int]] = []
+        for key in self._active_keys:
+            if key in seen:
+                continue
+            rec = self._edges.get(key)
+            if rec is None or (self.elapsed_sec - rec.last_contact_sec > self.occlusion_grace_sec):
+                if rec is not None:
                     rec.active = False
+                stale.append(key)
+        for key in stale:
+            self._active_keys.discard(key)
+
+    def active_records(self) -> List[ContactRecord]:
+        return [
+            self._edges[k]
+            for k in self._active_keys
+            if k in self._edges and self._edges[k].active
+        ]
 
     def trace_index_case(self, index_id: int) -> Dict[str, object]:
         """Returns 1st- and 2nd-degree contact sets for an index subject."""

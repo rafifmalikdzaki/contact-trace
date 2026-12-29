@@ -528,7 +528,8 @@ export function App() {
         calibration,
         config,
         spaceModelKey,
-        confidence
+        confidence,
+        tileMode
       );
       downloadBlob('contact-trace-annotated.mp4', blob);
     } catch (err) {
@@ -540,7 +541,7 @@ export function App() {
     } finally {
       setIsRenderingMp4(false);
     }
-  }, [calibration, confidence, config, mediaIsImage, spaceModelKey, spaceUrl]);
+  }, [calibration, confidence, config, mediaIsImage, spaceModelKey, spaceUrl, tileMode]);
 
   const handleTogglePause = useCallback(() => {
     setPaused((prev) => {

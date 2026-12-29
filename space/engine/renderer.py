@@ -33,6 +33,7 @@ def render_annotated_mp4(
     max_voronoi_radius_m: float = 3.6,
     sample_fps: float = 8.0,
     max_frames: int = 120,
+    tile_mode: str = "off",
 ) -> Dict[str, object]:
     """Processes video with SOTA detector + ByteTrack + Voronoi HUD and exports H.264 MP4."""
     cap = cv2.VideoCapture(str(input_path))
@@ -69,7 +70,7 @@ def render_annotated_mp4(
             continue
 
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        dets, _ = detector.detect(rgb, confidence=confidence)
+        dets, _ = detector.detect(rgb, confidence=confidence, tile_mode=tile_mode)
 
         if dets:
             xyxy = np.array(
@@ -144,19 +145,25 @@ def render_annotated_mp4(
 
             cv2.addWeighted(overlay, 0.28, canvas, 0.72, 0, canvas)
 
-            # Draw active contact lines
-            for rec in tracer.export_records():
-                if not rec["active"]:
+            # Draw active contact lines without redundant O(E log E) sorting
+            active_recs = tracer.active_records()
+            bg_drawn = 0
+            for rec in active_recs:
+                a_pt = foot_px.get(rec.a_id)
+                b_pt = foot_px.get(rec.b_id)
+                if not (a_pt and b_pt):
                     continue
-                a_pt = foot_px.get(rec["a_id"])
-                b_pt = foot_px.get(rec["b_id"])
-                if a_pt and b_pt:
-                    color = (68, 68, 239) if focus_id in (rec["a_id"], rec["b_id"]) else (11, 158, 245)
-                    cv2.line(canvas, a_pt, b_pt, color, 2 if focus_id in (rec["a_id"], rec["b_id"]) else 1, cv2.LINE_AA)
+                is_focus_edge = focus_id in (rec.a_id, rec.b_id)
+                if not is_focus_edge:
+                    if bg_drawn >= 120:
+                        continue
+                    bg_drawn += 1
+                color = (68, 68, 239) if is_focus_edge else (11, 158, 245)
+                cv2.line(canvas, a_pt, b_pt, color, 2 if is_focus_edge else 1, cv2.LINE_AA)
 
-            # Draw labels
+            # Draw labels (skip tiny sliver polygons < 0.05 m²)
             for cell in cells:
-                if len(cell.image_polygon) < 3:
+                if len(cell.image_polygon) < 3 or cell.area_sqm < 0.05:
                     continue
                 cx = int(round(sum(p[0] for p in cell.image_polygon) / len(cell.image_polygon) * width))
                 cy = int(round(sum(p[1] for p in cell.image_polygon) / len(cell.image_polygon) * height))
@@ -173,7 +180,7 @@ def render_annotated_mp4(
         focus_str = f"#{focus_cell.track_id:04d} {focus_cell.area_sqm:.2f}m2" if focus_cell else "#---- --.--m2"
         r_val = focus_cell.effective_radius_m if focus_cell else (math.sqrt(avg_area / math.pi) if avg_area > 0 else 0.0)
         zone = focus_cell.zone if focus_cell else classify_proxemic_zone(r_val * 2.0)
-        active_contacts = sum(1 for r in tracer.export_records() if r["active"])
+        active_contacts = len(tracer.active_records())
         bar_idx = min(10.0, (active_contacts / max(1, n_pop)) * 2.2 + max(0.0, (4.2 - avg_area) * 0.65)) if n_pop else 0.0
 
         hud_bg = canvas.copy()

@@ -10,6 +10,7 @@ import type {
   CrowdTelemetry,
   Detection,
   HomographyCalibration,
+  HomographyMatrix,
   IndexTraceResult,
   TrackedPerson,
   VoronoiCellData,
@@ -52,6 +53,9 @@ interface ViewportCanvasProps {
     engineMs: number;
   }) => void;
 }
+
+const TARGET_MIN_FRAME_MS = 1000 / 60; // Cap at 60Hz so 144Hz+ laptop displays stay cool
+const MAX_BG_CONTACT_VECTORS = 120; // Always draw 100% of focus vectors; cap ambient background clutter
 
 function pointInPolygon(
   px: number,
@@ -97,10 +101,21 @@ export function ViewportCanvas({
   onFrameSnapshot,
 }: ViewportCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasSizeRef = useRef<{ w: number; h: number; dpr: number }>({
+    w: 960,
+    h: 540,
+    dpr: 1,
+  });
+  const homographyRef = useRef<HomographyMatrix | null>(null);
   const lastReportedAspectRef = useRef<number>(0);
   const lastVideoTimeRef = useRef<number>(0);
   const lastAssimilatedSeqRef = useRef<number>(0);
   const lastAssimilatedTimeRef = useRef<number>(0);
+  const lastTraceRef = useRef<IndexTraceResult | null>(null);
+  const lastActiveIdRef = useRef<number | null>(null);
+  const dirtyRef = useRef<boolean>(true);
+  const photoStepDoneSeqRef = useRef<number>(-1);
+
   const interpolatorRef = useRef<KeyframeInterpolator>(new KeyframeInterpolator());
   const simulatorRef = useRef<CrossingSimulator>(
     new CrossingSimulator(calibration.widthMeters, calibration.heightMeters, simCount)
@@ -144,6 +159,36 @@ export function ViewportCanvas({
     onFrameSnapshot,
   };
 
+  // Memoize 3x3 homography (recompute only when calibration changes, not every frame)
+  useEffect(() => {
+    try {
+      homographyRef.current = buildHomography(calibration);
+    } catch {
+      homographyRef.current = null;
+    }
+    dirtyRef.current = true;
+    photoStepDoneSeqRef.current = -1;
+  }, [calibration]);
+
+  // Mark dirty whenever visual/filter state changes so paused/static modes repaint once cleanly
+  useEffect(() => {
+    dirtyRef.current = true;
+    photoStepDoneSeqRef.current = -1;
+  }, [
+    sourceMode,
+    inferenceBackend,
+    wsLiveStreaming,
+    videoEl,
+    imageEl,
+    spaceAnalysis,
+    config,
+    confidence,
+    overlays,
+    paused,
+    selectedTrackId,
+    simCount,
+  ]);
+
   useEffect(() => {
     simulatorRef.current.setTargetCount(simCount);
   }, [simCount]);
@@ -160,17 +205,95 @@ export function ViewportCanvas({
     latestDetectionsRef.current = [];
     lastVideoTimeRef.current = 0;
     lastAssimilatedSeqRef.current = 0;
+    lastTraceRef.current = null;
+    photoStepDoneSeqRef.current = -1;
+    dirtyRef.current = true;
   }, [resetCounter, contactGraphRef, latestDetectionsRef]);
+
+  // Track canvas CSS size via ResizeObserver (avoids forced layout reflow in rAF)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const updateSize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(320, Math.round(canvas.clientWidth * dpr));
+      const h = Math.max(240, Math.round(canvas.clientHeight * dpr));
+      canvasSizeRef.current = { w, h, dpr };
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      dirtyRef.current = true;
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     let rafId = 0;
+    let running = !document.hidden;
     let lastTime = performance.now();
+    let lastDrawTime = 0;
     let lastSnapshotTime = 0;
     let smoothedFps = 60;
     let smoothedEngineMs = 0.8;
 
+    const scheduleNext = () => {
+      if (running) {
+        rafId = requestAnimationFrame(render);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      const vid = propsRef.current.videoEl;
+      if (document.hidden) {
+        running = false;
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = 0;
+        if (vid && !vid.paused && propsRef.current.sourceMode === 'video') {
+          vid.pause();
+        }
+      } else {
+        running = true;
+        lastTime = performance.now();
+        dirtyRef.current = true;
+        if (
+          vid &&
+          vid.paused &&
+          !propsRef.current.paused &&
+          propsRef.current.sourceMode === 'video' &&
+          !propsRef.current.imageEl
+        ) {
+          vid.play().catch(() => {});
+        }
+        scheduleNext();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     const render = (now: number) => {
-      rafId = requestAnimationFrame(render);
+      scheduleNext();
+
+      // Throttle to <= 60 FPS so 120Hz/144Hz/165Hz laptop screens don't burn unnecessary CPU/GPU
+      const sinceLastDraw = now - lastDrawTime;
+      if (sinceLastDraw < TARGET_MIN_FRAME_MS - 1.2 && !dirtyRef.current) {
+        return;
+      }
+
+      const p = propsRef.current;
+      const isStaticPhoto = p.sourceMode === 'video' && p.imageEl !== null;
+      const hasNewDetections = detectionSeqRef.current !== photoStepDoneSeqRef.current;
+
+      // Skip redundant GPU redraws when paused or viewing an unchanged static photo
+      if ((p.paused || isStaticPhoto) && !dirtyRef.current && !hasNewDetections) {
+        lastTime = now;
+        return;
+      }
+      dirtyRef.current = false;
+      lastDrawTime = now;
+
       const dtMs = Math.max(1, now - lastTime);
       lastTime = now;
       const dtSec = Math.min(0.1, dtMs / 1000);
@@ -181,25 +304,14 @@ export function ViewportCanvas({
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const targetW = Math.max(320, Math.round(rect.width * dpr));
-      const targetH = Math.max(240, Math.round(rect.height * dpr));
-      if (canvas.width !== targetW || canvas.height !== targetH) {
-        canvas.width = targetW;
-        canvas.height = targetH;
+      const { w: width, h: height, dpr } = canvasSizeRef.current;
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
       }
 
-      const p = propsRef.current;
-      const width = canvas.width;
-      const height = canvas.height;
-
-      let H;
-      try {
-        H = buildHomography(p.calibration);
-      } catch {
-        return;
-      }
+      const H = homographyRef.current;
+      if (!H) return;
 
       const engStart = performance.now();
       let tracks: TrackedPerson[] = lastTracksRef.current;
@@ -223,18 +335,24 @@ export function ViewportCanvas({
           contactGraphRef.current.step(tracks, p.paused ? 0 : dtSec);
         }
         simulatorRef.current.renderScene(ctx, width, height, H);
-      } else if (p.sourceMode === 'video' && p.imageEl) {
+      } else if (isStaticPhoto && p.imageEl) {
         if (p.imageEl.naturalWidth > 0 && p.imageEl.naturalHeight > 0) {
           reportAspect(p.imageEl.naturalWidth / p.imageEl.naturalHeight);
         }
         ctx.fillStyle = '#090a0c';
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(p.imageEl, 0, 0, width, height);
-        const dets = latestDetectionsRef.current.filter(
-          (d) => d.score >= p.confidence
-        );
-        tracks = trackerRef.current.update(dets, H, dtSec);
-        contactGraphRef.current.step(tracks, 0.05);
+
+        if (hasNewDetections || tracks.length === 0) {
+          photoStepDoneSeqRef.current = detectionSeqRef.current;
+          trackerRef.current.reset(101);
+          contactGraphRef.current.reset();
+          const dets = latestDetectionsRef.current.filter(
+            (d) => d.score >= p.confidence
+          );
+          tracks = trackerRef.current.update(dets, H, 0.1);
+          contactGraphRef.current.step(tracks, 1.0);
+        }
       } else {
         ctx.fillStyle = '#090a0c';
         ctx.fillRect(0, 0, width, height);
@@ -247,7 +365,6 @@ export function ViewportCanvas({
           ctx.drawImage(vid, 0, 0, width, height);
 
           if (!p.paused) {
-            // Reset tracker & contact graph cleanly when looping video wraps back to 0s
             if (vid.currentTime + 0.5 < lastVideoTimeRef.current) {
               trackerRef.current.reset(101);
               contactGraphRef.current.reset();
@@ -256,7 +373,6 @@ export function ViewportCanvas({
             lastVideoTimeRef.current = vid.currentTime;
 
             if (p.inferenceBackend === 'hf-space' && p.wsLiveStreaming) {
-              // Real-time persistent WebSocket stream + decoupled 60Hz Kalman prediction
               wsClient.submitVideoFrame(vid, 640);
               const seq = detectionSeqRef.current;
               if (seq !== lastAssimilatedSeqRef.current) {
@@ -275,7 +391,6 @@ export function ViewportCanvas({
                 tracks = trackerRef.current.predict(H, dtSec);
               }
             } else if (p.inferenceBackend === 'hf-space' && p.spaceAnalysis) {
-              // Continuous 60Hz sub-frame trajectory interpolation between SOTA keyframes
               const interpolated = interpolatorRef.current.sampleAt(
                 p.spaceAnalysis.frames,
                 vid.currentTime,
@@ -283,7 +398,6 @@ export function ViewportCanvas({
               );
               tracks = trackerRef.current.update(interpolated, H, dtSec);
             } else if (p.inferenceBackend === 'browser') {
-              // Non-blocking WebGPU/WASM worker + decoupled 60Hz Kalman prediction
               visionClient.submitVideoFrame(vid, p.confidence, 512);
               const seq = detectionSeqRef.current;
               if (seq !== lastAssimilatedSeqRef.current) {
@@ -342,10 +456,10 @@ export function ViewportCanvas({
         if (hero) {
           activeId = hero.id;
         } else if (tracks.length > 0) {
-          // Pick a stable, well-established track near the center of the scene
           let best = tracks[0];
           let bestScore = -Infinity;
-          for (const t of tracks) {
+          for (let i = 0; i < tracks.length; i++) {
+            const t = tracks[i];
             const centerDist = Math.hypot(t.footImage.x - 0.5, t.footImage.y - 0.55);
             const score = Math.min(t.ageFrames, 40) * 0.04 - centerDist;
             if (score > bestScore) {
@@ -359,131 +473,211 @@ export function ViewportCanvas({
         }
       }
 
-      const trace =
-        activeId !== null
-          ? contactGraphRef.current.traceIndexCase(activeId)
-          : null;
+      // Refresh index-case BFS only on selection change or throttled 10Hz snapshot (not 60Hz)
+      const shouldSnapshot = now - lastSnapshotTime > 100 || activeId !== lastActiveIdRef.current;
+      if (shouldSnapshot) {
+        lastActiveIdRef.current = activeId;
+        lastTraceRef.current =
+          activeId !== null
+            ? contactGraphRef.current.traceIndexCase(activeId)
+            : null;
+      }
+      const trace = lastTraceRef.current;
 
-      // Render Voronoi polygons in clean z-order: normal -> 2nd-degree -> 1st-degree -> focus
-      if (p.overlays.showVoronoi) {
+      // 1. Batched Voronoi Polygons (cuts 150-500 GPU stroke calls down to ~4)
+      if (p.overlays.showVoronoi && cells.length > 0) {
         ctx.save();
-        const orderedCells = [...cells].sort((a, b) => {
-          const rank = (id: number) =>
-            id === activeId
-              ? 3
-              : trace?.firstDegreeIds.has(id)
-                ? 2
-                : trace?.secondDegreeIds.has(id)
-                  ? 1
-                  : 0;
-          return rank(a.trackId) - rank(b.trackId);
-        });
+        const secondCells: VoronoiCellData[] = [];
+        const firstCells: VoronoiCellData[] = [];
+        let focusCell: VoronoiCellData | null = null;
 
-        for (const cell of orderedCells) {
-          if (cell.imagePolygon.length < 3 || cell.areaSqM < 0.05) continue;
-          const isFocus = cell.trackId === activeId;
-          const isFirst = trace?.firstDegreeIds.has(cell.trackId) ?? false;
-          const isSecond = trace?.secondDegreeIds.has(cell.trackId) ?? false;
+        // Batch ALL normal cells into a single GPU path draw
+        ctx.beginPath();
+        for (let i = 0; i < cells.length; i++) {
+          const cell = cells[i];
+          const poly = cell.imagePolygon;
+          if (poly.length < 3 || cell.areaSqM < 0.05) continue;
 
-          ctx.beginPath();
-          const firstPt = cell.imagePolygon[0];
-          ctx.moveTo(firstPt.x * width, firstPt.y * height);
-          for (let k = 1; k < cell.imagePolygon.length; k++) {
-            ctx.lineTo(
-              cell.imagePolygon[k].x * width,
-              cell.imagePolygon[k].y * height
-            );
+          if (cell.trackId === activeId) {
+            focusCell = cell;
+            continue;
+          }
+          if (trace?.firstDegreeIds.has(cell.trackId)) {
+            firstCells.push(cell);
+            continue;
+          }
+          if (trace?.secondDegreeIds.has(cell.trackId)) {
+            secondCells.push(cell);
+            continue;
+          }
+
+          ctx.moveTo(poly[0].x * width, poly[0].y * height);
+          for (let k = 1; k < poly.length; k++) {
+            ctx.lineTo(poly[k].x * width, poly[k].y * height);
           }
           ctx.closePath();
+        }
+        ctx.strokeStyle = 'rgba(240, 242, 245, 0.46)';
+        ctx.lineWidth = 0.9 * dpr;
+        ctx.stroke();
 
-          if (isFocus) {
-            ctx.fillStyle = 'rgba(232, 85, 72, 0.30)';
-            ctx.fill();
-            ctx.strokeStyle = 'rgba(240, 101, 88, 0.98)';
-            ctx.lineWidth = 1.8 * dpr;
-          } else if (isFirst) {
-            ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
-            ctx.fill();
-            ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
-            ctx.lineWidth = 1.25 * dpr;
-          } else if (isSecond) {
-            ctx.fillStyle = 'rgba(202, 138, 4, 0.08)';
-            ctx.fill();
-            ctx.strokeStyle = 'rgba(234, 179, 8, 0.42)';
-            ctx.lineWidth = 1.0 * dpr;
-          } else {
-            ctx.strokeStyle = 'rgba(240, 242, 245, 0.46)';
-            ctx.lineWidth = 0.9 * dpr;
+        const drawGroup = (
+          list: VoronoiCellData[],
+          fill: string,
+          stroke: string,
+          lw: number
+        ) => {
+          if (list.length === 0) return;
+          ctx.beginPath();
+          for (let i = 0; i < list.length; i++) {
+            const poly = list[i].imagePolygon;
+            ctx.moveTo(poly[0].x * width, poly[0].y * height);
+            for (let k = 1; k < poly.length; k++) {
+              ctx.lineTo(poly[k].x * width, poly[k].y * height);
+            }
+            ctx.closePath();
           }
+          ctx.fillStyle = fill;
+          ctx.fill();
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = lw;
           ctx.stroke();
+        };
+
+        drawGroup(
+          secondCells,
+          'rgba(202, 138, 4, 0.08)',
+          'rgba(234, 179, 8, 0.42)',
+          1.0 * dpr
+        );
+        drawGroup(
+          firstCells,
+          'rgba(245, 158, 11, 0.16)',
+          'rgba(245, 158, 11, 0.78)',
+          1.25 * dpr
+        );
+        if (focusCell) {
+          drawGroup(
+            [focusCell],
+            'rgba(232, 85, 72, 0.30)',
+            'rgba(240, 101, 88, 0.98)',
+            1.8 * dpr
+          );
         }
         ctx.restore();
       }
 
-      // Render active proximity vectors
+      // 2. Batched Contact Vectors (cuts 900+ dashed draw calls down to 2!)
       if (p.overlays.showContactVectors) {
         const trackMap = new Map<number, TrackedPerson>();
-        for (const t of tracks) trackMap.set(t.id, t);
+        for (let i = 0; i < tracks.length; i++) {
+          trackMap.set(tracks[i].id, tracks[i]);
+        }
 
         const activeEdges = contactGraphRef.current.getActiveEdges();
         ctx.save();
-        ctx.font = `${Math.round(9.5 * dpr)}px "JetBrains Mono", monospace`;
-        ctx.textAlign = 'center';
+        ctx.setLineDash([4 * dpr, 3 * dpr]);
 
-        for (const edge of activeEdges) {
+        // Ambient background vectors (batched into 1 GPU call, capped for clarity & speed)
+        ctx.beginPath();
+        let bgCount = 0;
+        const focusLabels: Array<{ mx: number; my: number; dist: number }> = [];
+
+        for (let i = 0; i < activeEdges.length; i++) {
+          const edge = activeEdges[i];
+          const involvesFocus = edge.aId === activeId || edge.bId === activeId;
+          if (involvesFocus) continue;
+          if (bgCount >= MAX_BG_CONTACT_VECTORS) continue;
           const a = trackMap.get(edge.aId);
           const b = trackMap.get(edge.bId);
           if (!a || !b) continue;
-          const involvesFocus = edge.aId === activeId || edge.bId === activeId;
+          ctx.moveTo(a.footImage.x * width, a.footImage.y * height);
+          ctx.lineTo(b.footImage.x * width, b.footImage.y * height);
+          bgCount += 1;
+        }
+        if (bgCount > 0) {
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.40)';
+          ctx.lineWidth = 1.0 * dpr;
+          ctx.stroke();
+        }
 
+        // Focus subject vectors (always 100% rendered, batched into 1 GPU call)
+        ctx.beginPath();
+        let hasFocusEdges = false;
+        for (let i = 0; i < activeEdges.length; i++) {
+          const edge = activeEdges[i];
+          if (edge.aId !== activeId && edge.bId !== activeId) continue;
+          const a = trackMap.get(edge.aId);
+          const b = trackMap.get(edge.bId);
+          if (!a || !b) continue;
           const ax = a.footImage.x * width;
           const ay = a.footImage.y * height;
           const bx = b.footImage.x * width;
           const by = b.footImage.y * height;
-
-          ctx.strokeStyle = involvesFocus
-            ? 'rgba(239, 68, 68, 0.92)'
-            : 'rgba(245, 158, 11, 0.45)';
-          ctx.lineWidth = (involvesFocus ? 1.8 : 1.0) * dpr;
-          ctx.setLineDash([4 * dpr, 3 * dpr]);
-          ctx.beginPath();
           ctx.moveTo(ax, ay);
           ctx.lineTo(bx, by);
+          hasFocusEdges = true;
+          focusLabels.push({
+            mx: (ax + bx) * 0.5,
+            my: (ay + by) * 0.5 - 4 * dpr,
+            dist: edge.currentDistM,
+          });
+        }
+        if (hasFocusEdges) {
+          ctx.strokeStyle = 'rgba(239, 68, 68, 0.92)';
+          ctx.lineWidth = 1.8 * dpr;
           ctx.stroke();
 
-          if (involvesFocus) {
-            const mx = (ax + bx) * 0.5;
-            const my = (ay + by) * 0.5 - 4 * dpr;
-            ctx.setLineDash([]);
+          ctx.setLineDash([]);
+          ctx.font = `${Math.round(9.5 * dpr)}px "JetBrains Mono", monospace`;
+          ctx.textAlign = 'center';
+          for (let i = 0; i < focusLabels.length; i++) {
+            const fl = focusLabels[i];
             ctx.fillStyle = 'rgba(9, 10, 12, 0.82)';
-            ctx.fillRect(mx - 20 * dpr, my - 9 * dpr, 40 * dpr, 12 * dpr);
+            ctx.fillRect(fl.mx - 20 * dpr, fl.my - 9 * dpr, 40 * dpr, 12 * dpr);
             ctx.fillStyle = '#fca5a5';
-            ctx.fillText(`${edge.currentDistM.toFixed(2)}m`, mx, my);
+            ctx.fillText(`${fl.dist.toFixed(2)}m`, fl.mx, fl.my);
           }
         }
         ctx.restore();
       }
 
-      // Optional detection boxes
-      if (p.overlays.showBoxes) {
+      // 3. Optional Detection Boxes (batched)
+      if (p.overlays.showBoxes && tracks.length > 0) {
         ctx.save();
         ctx.lineWidth = 1.1 * dpr;
-        for (const t of tracks) {
-          const x = t.bbox.xmin * width;
-          const y = t.bbox.ymin * height;
-          const w = (t.bbox.xmax - t.bbox.xmin) * width;
-          const h = (t.bbox.ymax - t.bbox.ymin) * height;
-          ctx.strokeStyle =
-            t.id === activeId
-              ? 'rgba(232, 90, 79, 0.95)'
-              : 'rgba(148, 163, 184, 0.55)';
-          ctx.strokeRect(x, y, w, h);
+        ctx.beginPath();
+        let focusTrack: TrackedPerson | null = null;
+        for (let i = 0; i < tracks.length; i++) {
+          const t = tracks[i];
+          if (t.id === activeId) {
+            focusTrack = t;
+            continue;
+          }
+          ctx.rect(
+            t.bbox.xmin * width,
+            t.bbox.ymin * height,
+            (t.bbox.xmax - t.bbox.xmin) * width,
+            (t.bbox.ymax - t.bbox.ymin) * height
+          );
+        }
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+        ctx.stroke();
+
+        if (focusTrack) {
+          ctx.strokeStyle = 'rgba(232, 90, 79, 0.95)';
+          ctx.strokeRect(
+            focusTrack.bbox.xmin * width,
+            focusTrack.bbox.ymin * height,
+            (focusTrack.bbox.xmax - focusTrack.bbox.xmin) * width,
+            (focusTrack.bbox.ymax - focusTrack.bbox.ymin) * height
+          );
         }
         ctx.restore();
       }
 
-      // Cell labels (#0143 / 3.77m²) with screen-space de-cluttering in ultra-dense scrambles
-      if (p.overlays.showLabels) {
+      // 4. Crisp De-Cluttered Cell Labels (zero shadowBlur, integer cell occupancy keys)
+      if (p.overlays.showLabels && cells.length > 0) {
         ctx.save();
         const basePx = cells.length > 55 ? 8.5 : cells.length > 30 ? 9.4 : 10.5;
         const fontSize = Math.max(8, Math.round(basePx * dpr));
@@ -491,42 +685,40 @@ export function ViewportCanvas({
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        const occupied = new Set<string>();
+        const occupied = new Set<number>();
         const gridW = 46 * dpr;
         const gridH = 24 * dpr;
+        const off = Math.max(1, Math.round(dpr));
 
-        // Prioritize focus & 1st-degree contacts first so they never get culled
         const labelOrder = [...cells].sort((a, b) => {
           const prio = (id: number) =>
             id === activeId ? 0 : trace?.firstDegreeIds.has(id) ? 1 : 2;
           return prio(a.trackId) - prio(b.trackId);
         });
 
-        for (const cell of labelOrder) {
+        for (let i = 0; i < labelOrder.length; i++) {
+          const cell = labelOrder[i];
           if (cell.areaSqM < 0.05) continue;
           const lx = cell.labelImagePos.x * width;
           const ly = cell.labelImagePos.y * height;
-          if (lx < 16 * dpr || lx > width - 16 * dpr || ly < 14 * dpr || ly > height - 14 * dpr) {
+          if (
+            lx < 16 * dpr ||
+            lx > width - 16 * dpr ||
+            ly < 14 * dpr ||
+            ly > height - 14 * dpr
+          ) {
             continue;
           }
 
           const isFocus = cell.trackId === activeId;
           const isFirst = trace?.firstDegreeIds.has(cell.trackId) ?? false;
+          const cellKey = (Math.floor(lx / gridW) << 12) | (Math.floor(ly / gridH) & 0xfff);
 
           if (!isFocus && cells.length > 28) {
-            const gx = Math.floor(lx / gridW);
-            const gy = Math.floor(ly / gridH);
-            const key = `${gx}:${gy}`;
-            if (occupied.has(key)) continue;
-            occupied.add(key);
-          } else {
-            const gx = Math.floor(lx / gridW);
-            const gy = Math.floor(ly / gridH);
-            occupied.add(`${gx}:${gy}`);
+            if (occupied.has(cellKey)) continue;
           }
+          occupied.add(cellKey);
 
-          // Fast crisp 1px dark offset drop-shadow (eliminates slow software shadowBlur)
-          const off = Math.max(1, Math.round(dpr));
           const y1 = ly - fontSize * 0.58;
           const y2 = ly + fontSize * 0.58;
           const areaStr = `${cell.areaSqM.toFixed(2)}m²`;
@@ -547,8 +739,8 @@ export function ViewportCanvas({
         ctx.restore();
       }
 
-      // Throttled React HUD snapshot (~10 Hz)
-      if (now - lastSnapshotTime > 100) {
+      // 5. Throttled React HUD snapshot (~10 Hz)
+      if (shouldSnapshot) {
         lastSnapshotTime = now;
         const n = cells.length;
         const avgArea =
@@ -587,8 +779,12 @@ export function ViewportCanvas({
       }
     };
 
-    rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
+    scheduleNext();
+    return () => {
+      running = false;
+      if (rafId) cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [contactGraphRef, detectionSeqRef, latestDetectionsRef, visionClient, wsClient]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {

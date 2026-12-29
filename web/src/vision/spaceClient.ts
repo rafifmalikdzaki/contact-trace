@@ -210,7 +210,8 @@ export async function renderAnnotatedMp4OnSpace(
   calibration: HomographyCalibration,
   config: ContactTraceConfig,
   modelKey: SpaceModelKey = 'dfine-nano',
-  confidence = 0.35
+  confidence = 0.35,
+  tileMode: TileMode = 'off'
 ): Promise<Blob> {
   const cleanUrl = baseUrl.replace(/\/+$/, '');
   const form = new FormData();
@@ -220,6 +221,7 @@ export async function renderAnnotatedMp4OnSpace(
   form.append('max_voronoi_radius_m', String(config.maxVoronoiRadiusM));
   form.append('confidence', String(confidence));
   form.append('model_key', modelKey);
+  form.append('tile_mode', tileMode);
   form.append('sample_fps', '8');
 
   const res = await fetch(`${cleanUrl}/api/render-video`, {
