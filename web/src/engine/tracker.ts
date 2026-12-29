@@ -1,4 +1,5 @@
-import { imageToWorld } from './homography';
+import { imageToWorld, worldToImage } from './homography';
+import { SpatialHashGrid } from './spatialGrid';
 import type { BBox, Detection, HomographyMatrix, Point2D, TrackedPerson } from './types';
 
 export interface TrackerConfig {
@@ -6,9 +7,7 @@ export interface TrackerConfig {
   lowConfThresh: number;
   maxMatchDistM: number;
   maxMissedFrames: number;
-  /** Alpha-beta smoothing factor for ground position (0..1, higher = more reactive) */
   positionAlpha: number;
-  /** Velocity smoothing factor (0..1) */
   velocityBeta: number;
 }
 
@@ -48,19 +47,22 @@ export function computeIoU(a: BBox, b: BBox): number {
 }
 
 interface InternalDetection {
+  idx: number;
   det: Detection;
   footImage: Point2D;
   worldPos: Point2D;
 }
 
 /**
- * ByteTrack-inspired two-stage multi-object tracker operating in calibrated
- * metric ground-plane coordinates with constant-velocity prediction.
+ * Spatial-Hash-accelerated ByteTrack-inspired two-stage multi-object tracker.
+ * Supports decoupled 60Hz `predict(H, dt)` between asynchronous detector arrivals
+ * so live WebGPU & WebSocket streams glide continuously without snapping.
  */
 export class MultiObjectTracker {
   private tracks: TrackedPerson[] = [];
   private nextId: number;
   private config: TrackerConfig;
+  private detGrid = new SpatialHashGrid<InternalDetection>(2.5);
 
   constructor(config?: Partial<TrackerConfig>, initialId = 1) {
     this.config = { ...DEFAULT_CONFIG, ...config };
@@ -70,6 +72,7 @@ export class MultiObjectTracker {
   public reset(initialId = 1): void {
     this.tracks = [];
     this.nextId = initialId;
+    this.detGrid.clear();
   }
 
   public setConfidenceThresholds(confidence: number): void {
@@ -82,56 +85,90 @@ export class MultiObjectTracker {
     return this.tracks.filter((t) => t.missedFrames === 0);
   }
 
+  /**
+   * Smoothly extrapolates all active tracks forward at 60-120Hz between
+   * asynchronous detector arrivals (WebGPU worker or live WebSocket stream).
+   */
+  public predict(homography: HomographyMatrix, dtSec: number): TrackedPerson[] {
+    const safeDt = Math.max(0, Math.min(0.1, dtSec));
+    const damping = Math.exp(-1.2 * safeDt); // gentle velocity decay if detector lags
+
+    for (let i = 0; i < this.tracks.length; i++) {
+      const t = this.tracks[i];
+      if (t.missedFrames > 4) continue;
+      t.worldPos = {
+        x: t.worldPos.x + t.worldVel.x * safeDt,
+        y: t.worldPos.y + t.worldVel.y * safeDt,
+      };
+      t.worldVel.x *= damping;
+      t.worldVel.y *= damping;
+
+      const prevFoot = t.footImage;
+      const nextFoot = worldToImage(homography, t.worldPos);
+      const dx = nextFoot.x - prevFoot.x;
+      const dy = nextFoot.y - prevFoot.y;
+      t.footImage = nextFoot;
+      t.bbox = {
+        xmin: t.bbox.xmin + dx,
+        ymin: t.bbox.ymin + dy,
+        xmax: t.bbox.xmax + dx,
+        ymax: t.bbox.ymax + dy,
+      };
+    }
+
+    return this.getActiveTracks();
+  }
+
   public update(
     detections: Detection[],
     homography: HomographyMatrix,
     dtSec: number
   ): TrackedPerson[] {
-    const safeDt = Math.max(1 / 120, Math.min(0.25, dtSec));
+    const safeDt = Math.max(1 / 120, Math.min(0.5, dtSec));
 
-    // 1. Predict all existing tracks forward via constant-velocity model
-    for (const track of this.tracks) {
+    for (let i = 0; i < this.tracks.length; i++) {
+      const track = this.tracks[i];
       track.worldPos = {
         x: track.worldPos.x + track.worldVel.x * safeDt,
         y: track.worldPos.y + track.worldVel.y * safeDt,
       };
     }
 
-    // 2. Partition detections into high-confidence and low-confidence (ByteTrack)
     const highDets: InternalDetection[] = [];
     const lowDets: InternalDetection[] = [];
-    for (const det of detections) {
+    for (let i = 0; i < detections.length; i++) {
+      const det = detections[i];
       if (det.score < this.config.lowConfThresh) continue;
       const footImage = extractFootPoint(det.bbox);
       const worldPos = imageToWorld(homography, footImage);
-      const item: InternalDetection = { det, footImage, worldPos };
       if (det.score >= this.config.highConfThresh) {
-        highDets.push(item);
+        highDets.push({ idx: highDets.length, det, footImage, worldPos });
       } else {
-        lowDets.push(item);
+        lowDets.push({ idx: lowDets.length, det, footImage, worldPos });
       }
     }
 
-    const matchedTrackIndices = new Set<number>();
-    const matchedHighIndices = new Set<number>();
+    const matchedTrackIndices = new Uint8Array(this.tracks.length);
+    const matchedHighIndices = new Uint8Array(highDets.length);
 
-    // Stage 1: Match active/lost tracks with high-confidence detections
+    // Stage 1: Spatial-hash gated high-confidence association
     const stage1Pairs = this.associate(
       this.tracks,
       highDets,
       this.config.maxMatchDistM
     );
 
-    for (const [ti, di] of stage1Pairs) {
+    for (let k = 0; k < stage1Pairs.length; k++) {
+      const [ti, di] = stage1Pairs[k];
       this.updateTrack(this.tracks[ti], highDets[di], safeDt);
-      matchedTrackIndices.add(ti);
-      matchedHighIndices.add(di);
+      matchedTrackIndices[ti] = 1;
+      matchedHighIndices[di] = 1;
     }
 
-    // Stage 2: Match remaining unmatched tracks with low-confidence detections
+    // Stage 2: Low-confidence ByteTrack recovery
     const unmatchedTrackIndices: number[] = [];
     for (let i = 0; i < this.tracks.length; i++) {
-      if (!matchedTrackIndices.has(i)) {
+      if (!matchedTrackIndices[i]) {
         unmatchedTrackIndices.push(i);
       }
     }
@@ -143,23 +180,22 @@ export class MultiObjectTracker {
         lowDets,
         this.config.maxMatchDistM * 0.85
       );
-      for (const [localTi, di] of stage2Pairs) {
+      for (let k = 0; k < stage2Pairs.length; k++) {
+        const [localTi, di] = stage2Pairs[k];
         const ti = unmatchedTrackIndices[localTi];
         this.updateTrack(this.tracks[ti], lowDets[di], safeDt);
-        matchedTrackIndices.add(ti);
+        matchedTrackIndices[ti] = 1;
       }
     }
 
-    // Increment missed count for still-unmatched tracks
     for (let i = 0; i < this.tracks.length; i++) {
-      if (!matchedTrackIndices.has(i)) {
+      if (!matchedTrackIndices[i]) {
         this.tracks[i].missedFrames += 1;
       }
     }
 
-    // Spawn new tracks for unmatched high-confidence detections
     for (let di = 0; di < highDets.length; di++) {
-      if (matchedHighIndices.has(di)) continue;
+      if (matchedHighIndices[di]) continue;
       const item = highDets[di];
       const id = this.nextId++;
       this.tracks.push({
@@ -175,7 +211,6 @@ export class MultiObjectTracker {
       });
     }
 
-    // Prune expired tracks
     this.tracks = this.tracks.filter(
       (t) => t.missedFrames <= this.config.maxMissedFrames
     );
@@ -201,7 +236,7 @@ export class MultiObjectTracker {
       x: track.worldVel.x + (beta / dtSec) * residualX,
       y: track.worldVel.y + (beta / dtSec) * residualY,
     };
-    // Clamp unrealistic velocity spikes from noisy boxes
+
     const speed = Math.hypot(track.worldVel.x, track.worldVel.y);
     if (speed > 6.0) {
       const scale = 6.0 / speed;
@@ -217,49 +252,52 @@ export class MultiObjectTracker {
   }
 
   /**
-   * Associates tracks and detections by minimizing combined metric distance
-   * and (1 - IoU) cost.
+   * O(T * k) spatial-hash gated association minimizing metric distance + (1 - IoU).
    */
   private associate(
     tracks: TrackedPerson[],
     dets: InternalDetection[],
     maxDistM: number
   ): Array<[number, number]> {
-    interface Candidate {
-      ti: number;
-      di: number;
-      cost: number;
+    if (tracks.length === 0 || dets.length === 0) return [];
+
+    const maxGate = maxDistM * 1.72;
+    this.detGrid.setCellSize(maxGate);
+    this.detGrid.clear();
+    for (let di = 0; di < dets.length; di++) {
+      const d = dets[di];
+      this.detGrid.insert(d.worldPos.x, d.worldPos.y, d);
     }
 
-    const candidates: Candidate[] = [];
+    const candidates: Array<{ ti: number; di: number; cost: number }> = [];
     for (let ti = 0; ti < tracks.length; ti++) {
       const t = tracks[ti];
-      // Allow slightly larger gate for recently occluded tracks
       const gate = maxDistM * (1 + Math.min(t.missedFrames, 6) * 0.12);
-      for (let di = 0; di < dets.length; di++) {
-        const d = dets[di];
-        const dist = Math.hypot(
-          t.worldPos.x - d.worldPos.x,
-          t.worldPos.y - d.worldPos.y
-        );
-        if (dist > gate) continue;
+      const gateSq = gate * gate;
+
+      this.detGrid.queryNeighborhood(t.worldPos.x, t.worldPos.y, (d) => {
+        const dx = t.worldPos.x - d.worldPos.x;
+        const dy = t.worldPos.y - d.worldPos.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq > gateSq) return;
+        const dist = Math.sqrt(distSq);
         const iou = computeIoU(t.bbox, d.det.bbox);
-        // Combined normalized metric + visual overlap cost
-        const cost = dist / gate * 0.75 + (1 - iou) * 0.25;
-        candidates.push({ ti, di, cost });
-      }
+        const cost = (dist / gate) * 0.75 + (1 - iou) * 0.25;
+        candidates.push({ ti, di: d.idx, cost });
+      });
     }
 
     candidates.sort((a, b) => a.cost - b.cost);
 
-    const usedT = new Set<number>();
-    const usedD = new Set<number>();
+    const usedT = new Uint8Array(tracks.length);
+    const usedD = new Uint8Array(dets.length);
     const pairs: Array<[number, number]> = [];
 
-    for (const c of candidates) {
-      if (usedT.has(c.ti) || usedD.has(c.di)) continue;
-      usedT.add(c.ti);
-      usedD.add(c.di);
+    for (let k = 0; k < candidates.length; k++) {
+      const c = candidates[k];
+      if (usedT[c.ti] || usedD[c.di]) continue;
+      usedT[c.ti] = 1;
+      usedD[c.di] = 1;
       pairs.push([c.ti, c.di]);
     }
 

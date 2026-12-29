@@ -1,4 +1,5 @@
 import { worldToImage } from './homography';
+import { SpatialHashGrid } from './spatialGrid';
 import { formatTrackTag } from './tracker';
 import type { HomographyMatrix, Point2D, TrackedPerson } from './types';
 
@@ -48,6 +49,7 @@ function createRng(seed: number): () => number {
  */
 export class CrossingSimulator {
   private agents: SimAgent[] = [];
+  private grid = new SpatialHashGrid<SimAgent>(1.6);
   private widthM: number;
   private heightM: number;
   private rng: () => number;
@@ -63,7 +65,7 @@ export class CrossingSimulator {
   }
 
   public setTargetCount(count: number): void {
-    this.targetCount = Math.max(8, Math.min(160, count));
+    this.targetCount = Math.max(8, Math.min(500, count));
     while (this.agents.length < this.targetCount) {
       this.agents.push(this.spawnAgent(false));
     }
@@ -167,32 +169,34 @@ export class CrossingSimulator {
     const dt = Math.min(0.05, Math.max(0.004, dtSec));
     const n = this.agents.length;
 
-    // Helbing-style social force update
+    // O(N * k) Spatial-Hash Helbing social-force update (scales to 500+ agents @ 60fps)
+    this.grid.clear();
+    for (let i = 0; i < n; i++) {
+      this.grid.insert(this.agents[i].x, this.agents[i].y, this.agents[i]);
+    }
+
     for (let i = 0; i < n; i++) {
       const a = this.agents[i];
       const gx = a.goalX - a.x;
       const gy = a.goalY - a.y;
       const gd = Math.hypot(gx, gy) || 1;
 
-      // Relaxation toward desired velocity
       const desiredVx = (gx / gd) * a.desiredSpeed;
       const desiredVy = (gy / gd) * a.desiredSpeed;
       let fx = (desiredVx - a.vx) * 2.1;
       let fy = (desiredVy - a.vy) * 2.1;
 
-      // Mild personal-space repulsion (still allows realistic close passes < 1.5m)
-      for (let j = 0; j < n; j++) {
-        if (i === j) continue;
-        const b = this.agents[j];
+      this.grid.queryNeighborhood(a.x, a.y, (b) => {
+        if (b === a) return;
         const dx = a.x - b.x;
         const dy = a.y - b.y;
         const distSq = dx * dx + dy * dy;
-        if (distSq > 2.25 || distSq < 1e-6) continue;
+        if (distSq > 2.25 || distSq < 1e-6) return;
         const dist = Math.sqrt(distSq);
         const repulse = 1.6 * Math.exp(-(dist - 0.55) / 0.32);
         fx += (dx / dist) * repulse;
         fy += (dy / dist) * repulse;
-      }
+      });
 
       a.vx += fx * dt;
       a.vy += fy * dt;

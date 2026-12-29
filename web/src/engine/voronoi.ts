@@ -66,10 +66,33 @@ export function computePolygonCentroid(polygon: Point2D[]): Point2D {
   return { x: cx * factor, y: cy * factor };
 }
 
+const DEFAULT_CIRCLE_SEGMENTS = 20;
+const UNIT_CIRCLE_20: ReadonlyArray<{ c: number; s: number }> = Array.from(
+  { length: DEFAULT_CIRCLE_SEGMENTS },
+  (_, i) => {
+    const theta = (2 * Math.PI * i) / DEFAULT_CIRCLE_SEGMENTS;
+    return { c: Math.cos(theta), s: Math.sin(theta) };
+  }
+);
+
 /**
  * Generates a counter-clockwise regular N-gon approximating a circle of radius R.
+ * Uses a precomputed 20-vertex unit-circle LUT for zero per-frame trig overhead
+ * while staying within 1.7% of exact pi*R^2 area.
  */
-export function createCirclePolygon(center: Point2D, radius: number, segments = 24): Point2D[] {
+export function createCirclePolygon(
+  center: Point2D,
+  radius: number,
+  segments = DEFAULT_CIRCLE_SEGMENTS
+): Point2D[] {
+  if (segments === DEFAULT_CIRCLE_SEGMENTS) {
+    const pts = new Array<Point2D>(DEFAULT_CIRCLE_SEGMENTS);
+    for (let i = 0; i < DEFAULT_CIRCLE_SEGMENTS; i++) {
+      const u = UNIT_CIRCLE_20[i];
+      pts[i] = { x: center.x + radius * u.c, y: center.y + radius * u.s };
+    }
+    return pts;
+  }
   const pts: Point2D[] = [];
   for (let i = 0; i < segments; i++) {
     const theta = (2 * Math.PI * i) / segments;
@@ -179,7 +202,7 @@ export function computeMetricVoronoi(
   // Single pedestrian edge case: clipped circle inside ROI
   if (n === 1) {
     const t = tracks[0];
-    const circle = createCirclePolygon(t.worldPos, maxRadiusM, 24);
+    const circle = createCirclePolygon(t.worldPos, maxRadiusM);
     const clipped = clipPolygonConvex(circle, roiPolygonCCW);
     const areaSqM = computePolygonArea(clipped);
     const imagePolygon = clipped.map((p) => worldToImage(homography, p));
@@ -229,7 +252,7 @@ export function computeMetricVoronoi(
         pts.push({ x: rawPoly[k][0], y: rawPoly[k][1] });
       }
       // Clip to personal-space circle (Hall Public limit) and ROI bounds
-      const circle = createCirclePolygon(t.worldPos, maxRadiusM, 24);
+      const circle = createCirclePolygon(t.worldPos, maxRadiusM);
       const circleClipped = clipPolygonConvex(pts, circle);
       worldPolygon = clipPolygonConvex(circleClipped, roiPolygonCCW);
     }
