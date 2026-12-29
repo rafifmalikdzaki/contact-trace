@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PanelRightClose, PanelRightOpen } from 'lucide-react';
-import { createDefaultCalibration } from './engine/homography';
+import {
+  createDefaultCalibration,
+  createPets2009Calibration,
+} from './engine/homography';
 import { ContactGraphEngine, DEFAULT_CONTACT_CONFIG } from './engine/contactGraph';
 import type {
   ContactTraceConfig,
@@ -67,6 +70,7 @@ export function App() {
 
   // Media & playback state
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const currentVideoFileRef = useRef<File | null>(null);
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [videoFileName, setVideoFileName] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
@@ -184,8 +188,32 @@ export function App() {
     }
   }, [spaceUrl]);
 
+  const runSpaceInferenceForFile = useCallback(
+    async (file: File, cal: HomographyCalibration) => {
+      setIsAnalyzingSpace(true);
+      try {
+        const result = await analyzeVideoOnSpace(spaceUrl, file, cal, 6, 0.35);
+        setSpaceAnalysis(result);
+        setSpaceHealth('online');
+        setSpaceModelName(result.model);
+      } catch (err) {
+        setSpaceHealth('offline');
+        setVisionStatus({
+          state: 'error',
+          progress: 0,
+          message:
+            err instanceof Error ? err.message : 'HF Space inference error',
+        });
+      } finally {
+        setIsAnalyzingSpace(false);
+      }
+    },
+    [spaceUrl]
+  );
+
   const handleUploadVideo = useCallback(
     async (file: File) => {
+      currentVideoFileRef.current = file;
       setVideoFileName(file.name);
       setSpaceAnalysis(null);
       setResetCounter((c) => c + 1);
@@ -202,33 +230,48 @@ export function App() {
       }
 
       if (inferenceBackend === 'hf-space') {
-        setIsAnalyzingSpace(true);
-        try {
-          const result = await analyzeVideoOnSpace(
-            spaceUrl,
-            file,
-            calibration,
-            6,
-            0.35
-          );
-          setSpaceAnalysis(result);
-          setSpaceHealth('online');
-          setSpaceModelName(result.model);
-        } catch (err) {
-          setSpaceHealth('offline');
-          setVisionStatus({
-            state: 'error',
-            progress: 0,
-            message:
-              err instanceof Error ? err.message : 'HF Space inference error',
-          });
-        } finally {
-          setIsAnalyzingSpace(false);
-        }
+        await runSpaceInferenceForFile(file, calibration);
       }
     },
-    [calibration, inferenceBackend, spaceUrl]
+    [calibration, inferenceBackend, runSpaceInferenceForFile]
   );
+
+  const handleLoadSampleCCTV = useCallback(async () => {
+    const sampleCal = createPets2009Calibration();
+    setCalibration(sampleCal);
+    setSpaceAnalysis(null);
+    setResetCounter((c) => c + 1);
+    setVideoFileName('cctv-plaza.mp4 (PETS 2009)');
+
+    const sampleUrl = './samples/cctv-plaza.mp4';
+    const vid = videoRef.current;
+    if (vid) {
+      vid.srcObject = null;
+      vid.src = sampleUrl;
+      vid.loop = true;
+      vid.muted = true;
+      vid.play().catch(() => {});
+      setVideoEl(vid);
+    }
+
+    try {
+      const resp = await fetch(sampleUrl);
+      const blob = await resp.blob();
+      const file = new File([blob], 'cctv-plaza.mp4', { type: 'video/mp4' });
+      currentVideoFileRef.current = file;
+      if (inferenceBackend === 'hf-space') {
+        await runSpaceInferenceForFile(file, sampleCal);
+      }
+    } catch {
+      // Sample still plays locally even if fetch-to-File fails
+    }
+  }, [inferenceBackend, runSpaceInferenceForFile]);
+
+  const handleAnalyzeCurrentOnSpace = useCallback(async () => {
+    const file = currentVideoFileRef.current;
+    if (!file) return;
+    await runSpaceInferenceForFile(file, calibration);
+  }, [calibration, runSpaceInferenceForFile]);
 
   const handleTogglePause = useCallback(() => {
     setPaused((prev) => {
@@ -333,6 +376,8 @@ export function App() {
           spaceModelName={spaceModelName}
           onCheckSpace={handleCheckSpace}
           onUploadVideo={handleUploadVideo}
+          onLoadSampleCCTV={handleLoadSampleCCTV}
+          onAnalyzeCurrentOnSpace={handleAnalyzeCurrentOnSpace}
           isAnalyzingSpace={isAnalyzingSpace}
           videoFileName={videoFileName}
           paused={paused}

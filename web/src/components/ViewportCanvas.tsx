@@ -402,7 +402,13 @@ export function ViewportCanvas({
           contactGraphRef.current.getConfirmedEdges().length;
         // Composite crowd density + contact pressure bar index (0.0 - 10.0)
         const densityRatio =
-          n > 0 ? Math.min(10, (activeContacts / Math.max(1, n)) * 6 + Math.max(0, (4.5 - avgArea) * 0.8)) : 0;
+          n > 0
+            ? Math.min(
+                10,
+                (activeContacts / Math.max(1, n)) * 2.2 +
+                  Math.max(0, (4.2 - avgArea) * 0.65)
+              )
+            : 0;
 
         const selectedCell =
           cells.find((c) => c.trackId === activeId) ?? null;

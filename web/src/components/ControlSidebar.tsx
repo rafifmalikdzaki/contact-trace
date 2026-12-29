@@ -44,6 +44,8 @@ interface ControlSidebarProps {
   spaceModelName: string;
   onCheckSpace: () => void;
   onUploadVideo: (file: File) => void;
+  onLoadSampleCCTV: () => void;
+  onAnalyzeCurrentOnSpace: () => void;
   isAnalyzingSpace: boolean;
   videoFileName: string | null;
   paused: boolean;
@@ -80,6 +82,8 @@ export function ControlSidebar(props: ControlSidebarProps) {
     spaceModelName,
     onCheckSpace,
     onUploadVideo,
+    onLoadSampleCCTV,
+    onAnalyzeCurrentOnSpace,
     isAnalyzingSpace,
     videoFileName,
     paused,
@@ -189,10 +193,19 @@ export function ControlSidebar(props: ControlSidebarProps) {
 
           {sourceMode === 'video' && (
             <div className="space-y-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5">
+              <button
+                type="button"
+                onClick={onLoadSampleCCTV}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[#e85a4f]/50 bg-[#e85a4f]/15 px-3 py-1.5 font-mono text-[11px] font-medium text-red-200 hover:bg-[#e85a4f]/25 transition-colors"
+              >
+                <Film className="h-3.5 w-3.5 text-[#e85a4f]" />
+                <span>Load Real CCTV Sample (PETS 2009)</span>
+              </button>
+
               <label className="flex cursor-pointer items-center justify-center gap-2 rounded-md border border-dashed border-zinc-700 bg-zinc-950/70 px-3 py-2 font-mono text-[11px] text-zinc-300 hover:border-[#e85a4f]/60 hover:text-white transition-colors">
-                <Upload className="h-3.5 w-3.5 text-[#e85a4f]" />
+                <Upload className="h-3.5 w-3.5 text-zinc-400" />
                 <span className="truncate">
-                  {videoFileName ? videoFileName : 'Upload CCTV / Street MP4 / WebM'}
+                  {videoFileName ? videoFileName : 'Or upload custom MP4 / WebM'}
                 </span>
                 <input
                   type="file"
@@ -204,10 +217,21 @@ export function ControlSidebar(props: ControlSidebarProps) {
                   }}
                 />
               </label>
-              {isAnalyzingSpace && (
-                <div className="font-mono text-[10px] text-sky-400 animate-pulse">
-                  Running SOTA RF-DETR inference on Hugging Face Space...
-                </div>
+
+              {inferenceBackend === 'hf-space' && videoFileName && (
+                <button
+                  type="button"
+                  disabled={isAnalyzingSpace}
+                  onClick={onAnalyzeCurrentOnSpace}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md border border-sky-500/50 bg-sky-500/15 px-3 py-1.5 font-mono text-[11px] text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 transition-colors"
+                >
+                  <Cloud className="h-3.5 w-3.5" />
+                  <span>
+                    {isAnalyzingSpace
+                      ? 'Analyzing on HF Space...'
+                      : 'Run SOTA Inference on HF Space'}
+                  </span>
+                </button>
               )}
             </div>
           )}

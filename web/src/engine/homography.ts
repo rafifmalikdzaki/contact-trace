@@ -157,3 +157,19 @@ export function createDefaultCalibration(): HomographyCalibration {
     heightMeters: 14,
   };
 }
+
+/**
+ * Ground-plane calibration preset for the bundled PETS 2009 campus plaza CCTV clip.
+ */
+export function createPets2009Calibration(): HomographyCalibration {
+  return {
+    imagePoints: [
+      { x: 0.04, y: 0.31 },
+      { x: 0.92, y: 0.24 },
+      { x: 0.98, y: 0.84 },
+      { x: 0.02, y: 0.45 },
+    ],
+    widthMeters: 22,
+    heightMeters: 12,
+  };
+}
