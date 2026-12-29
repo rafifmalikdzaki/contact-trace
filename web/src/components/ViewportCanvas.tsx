@@ -89,6 +89,7 @@ export function ViewportCanvas({
 }: ViewportCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastReportedAspectRef = useRef<number>(0);
+  const lastVideoTimeRef = useRef<number>(0);
   const simulatorRef = useRef<CrossingSimulator>(
     new CrossingSimulator(calibration.widthMeters, calibration.heightMeters, simCount)
   );
@@ -142,6 +143,7 @@ export function ViewportCanvas({
     trackerRef.current.reset(101);
     contactGraphRef.current.reset();
     latestDetectionsRef.current = [];
+    lastVideoTimeRef.current = 0;
   }, [resetCounter, contactGraphRef, latestDetectionsRef]);
 
   useEffect(() => {
@@ -228,6 +230,13 @@ export function ViewportCanvas({
           ctx.drawImage(vid, 0, 0, width, height);
 
           if (!p.paused) {
+            // Reset tracker & contact graph cleanly when looping video wraps back to 0s
+            if (vid.currentTime + 0.5 < lastVideoTimeRef.current) {
+              trackerRef.current.reset(101);
+              contactGraphRef.current.reset();
+            }
+            lastVideoTimeRef.current = vid.currentTime;
+
             if (p.inferenceBackend === 'hf-space' && p.spaceAnalysis) {
               const tSec = vid.currentTime;
               const frames = p.spaceAnalysis.frames;
@@ -288,8 +297,25 @@ export function ViewportCanvas({
 
       let activeId = p.selectedTrackId;
       if (activeId === null || !tracks.some((t) => t.id === activeId)) {
-        const hero = tracks.find((t) => t.id === 143) ?? tracks[0] ?? null;
-        activeId = hero ? hero.id : null;
+        const hero = tracks.find((t) => t.id === 143);
+        if (hero) {
+          activeId = hero.id;
+        } else if (tracks.length > 0) {
+          // Pick a stable, well-established track near the center of the scene
+          let best = tracks[0];
+          let bestScore = -Infinity;
+          for (const t of tracks) {
+            const centerDist = Math.hypot(t.footImage.x - 0.5, t.footImage.y - 0.55);
+            const score = Math.min(t.ageFrames, 40) * 0.04 - centerDist;
+            if (score > bestScore) {
+              bestScore = score;
+              best = t;
+            }
+          }
+          activeId = best.id;
+        } else {
+          activeId = null;
+        }
       }
 
       const trace =
@@ -297,11 +323,23 @@ export function ViewportCanvas({
           ? contactGraphRef.current.traceIndexCase(activeId)
           : null;
 
-      // Render Voronoi polygons
+      // Render Voronoi polygons in clean z-order: normal -> 2nd-degree -> 1st-degree -> focus
       if (p.overlays.showVoronoi) {
         ctx.save();
-        for (const cell of cells) {
-          if (cell.imagePolygon.length < 3) continue;
+        const orderedCells = [...cells].sort((a, b) => {
+          const rank = (id: number) =>
+            id === activeId
+              ? 3
+              : trace?.firstDegreeIds.has(id)
+                ? 2
+                : trace?.secondDegreeIds.has(id)
+                  ? 1
+                  : 0;
+          return rank(a.trackId) - rank(b.trackId);
+        });
+
+        for (const cell of orderedCells) {
+          if (cell.imagePolygon.length < 3 || cell.areaSqM < 0.05) continue;
           const isFocus = cell.trackId === activeId;
           const isFirst = trace?.firstDegreeIds.has(cell.trackId) ?? false;
           const isSecond = trace?.secondDegreeIds.has(cell.trackId) ?? false;
@@ -318,23 +356,23 @@ export function ViewportCanvas({
           ctx.closePath();
 
           if (isFocus) {
-            ctx.fillStyle = 'rgba(232, 85, 72, 0.28)';
+            ctx.fillStyle = 'rgba(232, 85, 72, 0.30)';
             ctx.fill();
-            ctx.strokeStyle = 'rgba(239, 98, 86, 0.95)';
-            ctx.lineWidth = 1.7 * dpr;
+            ctx.strokeStyle = 'rgba(240, 101, 88, 0.98)';
+            ctx.lineWidth = 1.8 * dpr;
           } else if (isFirst) {
             ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
             ctx.fill();
-            ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
-            ctx.lineWidth = 1.2 * dpr;
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
+            ctx.lineWidth = 1.25 * dpr;
           } else if (isSecond) {
             ctx.fillStyle = 'rgba(202, 138, 4, 0.08)';
             ctx.fill();
             ctx.strokeStyle = 'rgba(234, 179, 8, 0.42)';
             ctx.lineWidth = 1.0 * dpr;
           } else {
-            ctx.strokeStyle = 'rgba(240, 242, 245, 0.48)';
-            ctx.lineWidth = 0.95 * dpr;
+            ctx.strokeStyle = 'rgba(240, 242, 245, 0.46)';
+            ctx.lineWidth = 0.9 * dpr;
           }
           ctx.stroke();
         }
@@ -403,22 +441,48 @@ export function ViewportCanvas({
         ctx.restore();
       }
 
-      // Cell labels (#0143 / 3.77m²) — scale down gracefully in ultra-dense scrambles (N > 35)
+      // Cell labels (#0143 / 3.77m²) with screen-space de-cluttering in ultra-dense scrambles
       if (p.overlays.showLabels) {
         ctx.save();
-        const basePx = cells.length > 50 ? 8.2 : cells.length > 30 ? 9.2 : 10.5;
+        const basePx = cells.length > 55 ? 8.5 : cells.length > 30 ? 9.4 : 10.5;
         const fontSize = Math.max(8, Math.round(basePx * dpr));
         ctx.font = `500 ${fontSize}px "JetBrains Mono", monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        for (const cell of cells) {
+        const occupied = new Set<string>();
+        const gridW = 46 * dpr;
+        const gridH = 24 * dpr;
+
+        // Prioritize focus & 1st-degree contacts first so they never get culled
+        const labelOrder = [...cells].sort((a, b) => {
+          const prio = (id: number) =>
+            id === activeId ? 0 : trace?.firstDegreeIds.has(id) ? 1 : 2;
+          return prio(a.trackId) - prio(b.trackId);
+        });
+
+        for (const cell of labelOrder) {
+          if (cell.areaSqM < 0.05) continue;
           const lx = cell.labelImagePos.x * width;
           const ly = cell.labelImagePos.y * height;
-          if (lx < 10 || lx > width - 10 || ly < 10 || ly > height - 10) continue;
+          if (lx < 16 * dpr || lx > width - 16 * dpr || ly < 14 * dpr || ly > height - 14 * dpr) {
+            continue;
+          }
 
           const isFocus = cell.trackId === activeId;
           const isFirst = trace?.firstDegreeIds.has(cell.trackId) ?? false;
+
+          if (!isFocus && cells.length > 28) {
+            const gx = Math.floor(lx / gridW);
+            const gy = Math.floor(ly / gridH);
+            const key = `${gx}:${gy}`;
+            if (occupied.has(key)) continue;
+            occupied.add(key);
+          } else {
+            const gx = Math.floor(lx / gridW);
+            const gy = Math.floor(ly / gridH);
+            occupied.add(`${gx}:${gy}`);
+          }
 
           ctx.shadowColor = 'rgba(0, 0, 0, 0.95)';
           ctx.shadowBlur = 4 * dpr;
@@ -426,7 +490,7 @@ export function ViewportCanvas({
             ? '#f06558'
             : isFirst
               ? '#fbbf24'
-              : 'rgba(242, 245, 248, 0.92)';
+              : 'rgba(242, 245, 248, 0.90)';
 
           ctx.fillText(cell.tag, lx, ly - fontSize * 0.58);
           ctx.fillText(`${cell.areaSqM.toFixed(2)}m²`, lx, ly + fontSize * 0.58);

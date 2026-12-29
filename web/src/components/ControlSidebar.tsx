@@ -329,9 +329,12 @@ export function ControlSidebar(props: ControlSidebarProps) {
                         >
                           {feed.camCode}
                         </span>
-                        {selected && (
-                          <span className="h-1.5 w-1.5 rounded-full bg-[#e85a4f] animate-pulse" />
-                        )}
+                        <span className="flex items-center gap-1 text-zinc-500">
+                          <span>{feed.durationLabel}</span>
+                          {selected && (
+                            <span className="h-1.5 w-1.5 rounded-full bg-[#e85a4f] animate-pulse" />
+                          )}
+                        </span>
                       </div>
                       <div className="truncate text-[10px] font-medium leading-tight mt-0.5">
                         {feed.name}

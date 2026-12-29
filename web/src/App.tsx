@@ -29,7 +29,7 @@ import {
   type SpaceVideoAnalysisResponse,
   type StreamProgressEvent,
 } from './vision/spaceClient';
-import { HudOverlay } from './components/HudOverlay';
+import { HudOverlay, StatusFooterBar } from './components/HudOverlay';
 import { CalibrationOverlay } from './components/CalibrationOverlay';
 import {
   ControlSidebar,
@@ -64,14 +64,15 @@ export function App() {
   const [browserModelId, setBrowserModelId] = useState<BrowserModelId>(
     'onnx-community/dfine_n_coco-ONNX'
   );
-  const [spaceModelKey, setSpaceModelKey] =
-    useState<SpaceModelKey>('dfine-nano');
+  const [spaceModelKey, setSpaceModelKey] = useState<SpaceModelKey>(
+    IS_NATIVE_HF_SPACE ? 'dfine-small' : 'dfine-nano'
+  );
   const [spaceModels, setSpaceModels] =
     useState<SpaceModelMeta[]>(DEFAULT_SPACE_MODELS);
-  const [confidence, setConfidence] = useState<number>(0.25);
+  const [confidence, setConfidence] = useState<number>(0.24);
   const [sahiTiled, setSahiTiled] = useState<boolean>(true);
   const [mediaAspect, setMediaAspect] = useState<number>(16 / 9);
-  const viewportWrapRef = useRef<HTMLElement | null>(null);
+  const viewportWrapRef = useRef<HTMLDivElement | null>(null);
   const [stageBox, setStageBox] = useState<{ w: number; h: number } | null>(null);
 
   const [visionStatus, setVisionStatus] = useState<VisionStatus>({
@@ -98,6 +99,8 @@ export function App() {
   // Media & playback state
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const currentMediaFileRef = useRef<File | null>(null);
+  const lastObjectUrlRef = useRef<string | null>(null);
+  const feedRequestIdRef = useRef<number>(0);
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [imageEl, setImageEl] = useState<HTMLImageElement | null>(null);
   const [mediaFileName, setMediaFileName] = useState<string | null>(null);
@@ -330,12 +333,21 @@ export function App() {
     [confidence, sahiTiled, spaceUrl]
   );
 
-  // Switch between bundled real CCTV feeds (Shibuya, PETS 2009, Corridor, Aisle)
+  // Switch between bundled real CCTV feeds (Shibuya, Oxford, Zurich, PETS 2009)
   const handleSelectCctvFeed = useCallback(async (feedId: CctvFeedId) => {
+    const reqId = ++feedRequestIdRef.current;
     const feed = CCTV_FEEDS.find((f) => f.id === feedId) ?? CCTV_FEEDS[0];
+
+    if (lastObjectUrlRef.current) {
+      URL.revokeObjectURL(lastObjectUrlRef.current);
+      lastObjectUrlRef.current = null;
+    }
+
     setActiveCctvFeedId(feed.id);
     setCalibration(feed.calibration);
     setConfidence(feed.defaultConfidence);
+    setSpaceModelKey(feed.defaultModelKey);
+    setSahiTiled(feed.defaultTiled);
     setConfig((prev) => ({
       ...prev,
       maxVoronoiRadiusM: feed.defaultMaxVoronoiRadiusM,
@@ -344,6 +356,7 @@ export function App() {
     setImageEl(null);
     setMediaIsImage(false);
     setMediaFileName(`${feed.camCode} • ${feed.name} (${feed.location})`);
+    setSelectedTrackId(null);
     setResetCounter((c) => c + 1);
     setTimeline([]);
     setSpaceAnalysis(null);
@@ -361,8 +374,10 @@ export function App() {
     // Load pre-computed real D-FINE SOTA detections immediately (0ms wait)
     try {
       const jsonResp = await fetch(feed.precomputedJsonUrl);
+      if (reqId !== feedRequestIdRef.current) return;
       if (jsonResp.ok) {
         const cached = (await jsonResp.json()) as SpaceVideoAnalysisResponse;
+        if (reqId !== feedRequestIdRef.current) return;
         setSpaceAnalysis(cached);
         setSpaceModelLabel(cached.model);
       }
@@ -373,7 +388,9 @@ export function App() {
     // Stage File blob so user can re-run live with another SOTA model or export MP4
     try {
       const resp = await fetch(feed.videoUrl);
+      if (reqId !== feedRequestIdRef.current) return;
       const blob = await resp.blob();
+      if (reqId !== feedRequestIdRef.current) return;
       currentMediaFileRef.current = new File([blob], `${feed.id}.mp4`, {
         type: 'video/mp4',
       });
@@ -391,18 +408,34 @@ export function App() {
     }
   }, [handleSelectCctvFeed]);
 
+  // Revoke any active object URL on unmount
+  useEffect(() => {
+    return () => {
+      if (lastObjectUrlRef.current) {
+        URL.revokeObjectURL(lastObjectUrlRef.current);
+      }
+    };
+  }, []);
+
   const handleUploadMedia = useCallback(
     async (file: File) => {
+      feedRequestIdRef.current += 1;
+      if (lastObjectUrlRef.current) {
+        URL.revokeObjectURL(lastObjectUrlRef.current);
+      }
+      const url = URL.createObjectURL(file);
+      lastObjectUrlRef.current = url;
+
       const isImg = file.type.startsWith('image/');
       currentMediaFileRef.current = file;
       setActiveCctvFeedId(null);
       setMediaFileName(file.name);
       setMediaIsImage(isImg);
+      setSelectedTrackId(null);
       setSpaceAnalysis(null);
       setResetCounter((c) => c + 1);
       setTimeline([]);
 
-      const url = URL.createObjectURL(file);
       if (isImg) {
         const img = new Image();
         img.onload = () => {
@@ -488,84 +521,87 @@ export function App() {
     <div className="flex min-h-[100dvh] lg:h-[100dvh] w-full flex-col lg:flex-row lg:overflow-hidden bg-[#060709]">
       <video ref={videoRef} playsInline muted className="hidden" />
 
-      {/* Responsive Aspect-Preserving Tactical Viewport */}
-      <main
-        ref={viewportWrapRef}
-        className="relative flex w-full lg:flex-1 items-center justify-center overflow-hidden bg-[#060709] min-h-[280px] sm:min-h-[380px] lg:min-h-0"
-      >
+      {/* Responsive Aspect-Preserving Tactical Viewport + Non-Overlapping Footer */}
+      <main className="flex w-full lg:flex-1 flex-col overflow-hidden bg-[#060709]">
         <div
-          className="relative overflow-hidden bg-[#090a0c] shadow-2xl"
-          style={
-            stageBox
-              ? { width: `${stageBox.w}px`, height: `${stageBox.h}px` }
-              : { width: '100%', aspectRatio: String(mediaAspect) }
-          }
+          ref={viewportWrapRef}
+          className="relative flex flex-1 w-full items-center justify-center overflow-hidden bg-[#060709] min-h-[260px] sm:min-h-[360px] lg:min-h-0"
         >
-          <ViewportCanvas
-            sourceMode={sourceMode}
-            inferenceBackend={inferenceBackend}
-            videoEl={videoEl}
-            imageEl={imageEl}
-            visionClient={visionClientRef.current}
-            latestDetectionsRef={latestDetectionsRef}
-            spaceAnalysis={spaceAnalysis}
-            calibration={calibration}
-            config={config}
-            confidence={confidence}
-            overlays={overlays}
-            paused={paused}
-            simCount={simCount}
-            resetCounter={resetCounter}
-            selectedTrackId={selectedTrackId}
-            onSelectTrack={setSelectedTrackId}
-            onMediaAspectChange={setMediaAspect}
-            contactGraphRef={contactGraphRef}
-            onFrameSnapshot={({ telemetry: t, selectedCell: sc, trace: tr }) => {
-              setTelemetry(t);
-              setSelectedCell(sc);
-              setTrace(tr);
-              const now = performance.now();
-              if (now - lastTimelineSampleRef.current > 450) {
-                lastTimelineSampleRef.current = now;
-                setTimeline((prev) => {
-                  const next = [
-                    ...prev,
-                    { contacts: t.activeContacts, barIndex: t.barIndex },
-                  ];
-                  return next.length > 56 ? next.slice(next.length - 56) : next;
-                });
-              }
-            }}
-          />
-
-          {calibrating && (
-            <CalibrationOverlay
+          <div
+            className="relative overflow-hidden bg-[#090a0c] shadow-2xl"
+            style={
+              stageBox
+                ? { width: `${stageBox.w}px`, height: `${stageBox.h}px` }
+                : { width: '100%', aspectRatio: String(mediaAspect) }
+            }
+          >
+            <ViewportCanvas
+              sourceMode={sourceMode}
+              inferenceBackend={inferenceBackend}
+              videoEl={videoEl}
+              imageEl={imageEl}
+              visionClient={visionClientRef.current}
+              latestDetectionsRef={latestDetectionsRef}
+              spaceAnalysis={spaceAnalysis}
               calibration={calibration}
-              onChange={setCalibration}
-              onDone={() => setCalibrating(false)}
+              config={config}
+              confidence={confidence}
+              overlays={overlays}
+              paused={paused}
+              simCount={simCount}
+              resetCounter={resetCounter}
+              selectedTrackId={selectedTrackId}
+              onSelectTrack={setSelectedTrackId}
+              onMediaAspectChange={setMediaAspect}
+              contactGraphRef={contactGraphRef}
+              onFrameSnapshot={({ telemetry: t, selectedCell: sc, trace: tr }) => {
+                setTelemetry(t);
+                setSelectedCell(sc);
+                setTrace(tr);
+                const now = performance.now();
+                if (now - lastTimelineSampleRef.current > 450) {
+                  lastTimelineSampleRef.current = now;
+                  setTimeline((prev) => {
+                    const next = [
+                      ...prev,
+                      { contacts: t.activeContacts, barIndex: t.barIndex },
+                    ];
+                    return next.length > 56 ? next.slice(next.length - 56) : next;
+                  });
+                }
+              }}
             />
-          )}
+
+            {calibrating && (
+              <CalibrationOverlay
+                calibration={calibration}
+                onChange={setCalibration}
+                onDone={() => setCalibrating(false)}
+              />
+            )}
+          </div>
+
+          <HudOverlay telemetry={telemetry} selectedCell={selectedCell} />
+
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((v) => !v)}
+            title={sidebarOpen ? 'Hide controls' : 'Show controls'}
+            className="hidden lg:flex absolute top-4 right-4 z-20 rounded-md border border-white/15 bg-black/70 p-2 text-zinc-200 backdrop-blur-md hover:bg-zinc-900 hover:text-white transition-colors"
+          >
+            {sidebarOpen ? (
+              <PanelRightClose className="h-4 w-4" />
+            ) : (
+              <PanelRightOpen className="h-4 w-4" />
+            )}
+          </button>
         </div>
 
-        <HudOverlay
+        <StatusFooterBar
           telemetry={telemetry}
-          selectedCell={selectedCell}
           engineBadge={engineBadge}
           inferenceMs={sourceMode === 'simulation' ? null : inferenceMs}
         />
-
-        <button
-          type="button"
-          onClick={() => setSidebarOpen((v) => !v)}
-          title={sidebarOpen ? 'Hide controls' : 'Show controls'}
-          className="hidden lg:flex absolute top-4 right-4 z-20 rounded-md border border-white/15 bg-black/70 p-2 text-zinc-200 backdrop-blur-md hover:bg-zinc-900 hover:text-white transition-colors"
-        >
-          {sidebarOpen ? (
-            <PanelRightClose className="h-4 w-4" />
-          ) : (
-            <PanelRightOpen className="h-4 w-4" />
-          )}
-        </button>
       </main>
 
       {sidebarOpen && (
