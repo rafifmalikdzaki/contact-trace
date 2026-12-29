@@ -72,6 +72,12 @@ export class MultiObjectTracker {
     this.nextId = initialId;
   }
 
+  public setConfidenceThresholds(confidence: number): void {
+    const high = Math.max(0.12, Math.min(0.9, confidence));
+    this.config.highConfThresh = high;
+    this.config.lowConfThresh = Math.max(0.08, high * 0.65);
+  }
+
   public getActiveTracks(): TrackedPerson[] {
     return this.tracks.filter((t) => t.missedFrames === 0);
   }

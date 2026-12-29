@@ -63,13 +63,15 @@ export async function analyzeImageOnSpace(
   baseUrl: string,
   file: File,
   modelKey: SpaceModelKey = 'dfine-nano',
-  confidence = 0.35
+  confidence = 0.35,
+  tiled = false
 ): Promise<SpaceFrameAnalysisResponse> {
   const cleanUrl = baseUrl.replace(/\/+$/, '');
   const form = new FormData();
   form.append('file', file);
   form.append('confidence', String(confidence));
   form.append('model_key', modelKey);
+  form.append('tiled', String(tiled));
 
   const res = await fetch(`${cleanUrl}/api/analyze-frame`, {
     method: 'POST',
@@ -92,6 +94,7 @@ export async function streamAnalyzeVideoOnSpace(
   modelKey: SpaceModelKey = 'dfine-nano',
   sampleFps = 6,
   confidence = 0.35,
+  tiled = false,
   onProgress?: (ev: StreamProgressEvent) => void,
   onPartialAnalysis?: (partial: SpaceVideoAnalysisResponse) => void
 ): Promise<SpaceVideoAnalysisResponse> {
@@ -101,6 +104,7 @@ export async function streamAnalyzeVideoOnSpace(
   form.append('sample_fps', String(sampleFps));
   form.append('confidence', String(confidence));
   form.append('model_key', modelKey);
+  form.append('tiled', String(tiled));
 
   const res = await fetch(`${cleanUrl}/api/analyze-video-stream`, {
     method: 'POST',

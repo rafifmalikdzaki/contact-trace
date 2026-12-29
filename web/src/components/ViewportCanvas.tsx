@@ -38,6 +38,7 @@ interface ViewportCanvasProps {
   resetCounter: number;
   selectedTrackId: number | null;
   onSelectTrack: (trackId: number) => void;
+  onMediaAspectChange?: (aspect: number) => void;
   contactGraphRef: React.MutableRefObject<ContactGraphEngine>;
   onFrameSnapshot: (snapshot: {
     telemetry: CrowdTelemetry;
@@ -82,10 +83,12 @@ export function ViewportCanvas({
   resetCounter,
   selectedTrackId,
   onSelectTrack,
+  onMediaAspectChange,
   contactGraphRef,
   onFrameSnapshot,
 }: ViewportCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastReportedAspectRef = useRef<number>(0);
   const simulatorRef = useRef<CrossingSimulator>(
     new CrossingSimulator(calibration.widthMeters, calibration.heightMeters, simCount)
   );
@@ -106,6 +109,7 @@ export function ViewportCanvas({
     paused,
     selectedTrackId,
     onSelectTrack,
+    onMediaAspectChange,
     onFrameSnapshot,
   });
   propsRef.current = {
@@ -121,6 +125,7 @@ export function ViewportCanvas({
     paused,
     selectedTrackId,
     onSelectTrack,
+    onMediaAspectChange,
     onFrameSnapshot,
   };
 
@@ -178,14 +183,30 @@ export function ViewportCanvas({
       }
 
       let tracks: TrackedPerson[] = lastTracksRef.current;
+      trackerRef.current.setConfidenceThresholds(p.confidence);
+
+      const reportAspect = (aspect: number) => {
+        if (
+          aspect > 0.2 &&
+          aspect < 5 &&
+          Math.abs(aspect - lastReportedAspectRef.current) > 0.015
+        ) {
+          lastReportedAspectRef.current = aspect;
+          p.onMediaAspectChange?.(aspect);
+        }
+      };
 
       if (p.sourceMode === 'simulation') {
+        reportAspect(16 / 9);
         if (!p.paused || tracks.length === 0) {
           tracks = simulatorRef.current.step(p.paused ? 0.0001 : dtSec, H);
           contactGraphRef.current.step(tracks, p.paused ? 0 : dtSec);
         }
         simulatorRef.current.renderScene(ctx, width, height, H);
       } else if (p.sourceMode === 'video' && p.imageEl) {
+        if (p.imageEl.naturalWidth > 0 && p.imageEl.naturalHeight > 0) {
+          reportAspect(p.imageEl.naturalWidth / p.imageEl.naturalHeight);
+        }
         // Static CCTV / street photo inspection mode
         ctx.fillStyle = '#090a0c';
         ctx.fillRect(0, 0, width, height);
@@ -201,6 +222,9 @@ export function ViewportCanvas({
 
         const vid = p.videoEl;
         if (vid && vid.readyState >= 2) {
+          if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+            reportAspect(vid.videoWidth / vid.videoHeight);
+          }
           ctx.drawImage(vid, 0, 0, width, height);
 
           if (!p.paused) {
@@ -379,10 +403,11 @@ export function ViewportCanvas({
         ctx.restore();
       }
 
-      // Cell labels (#0143 / 3.77m²)
+      // Cell labels (#0143 / 3.77m²) — scale down gracefully in ultra-dense scrambles (N > 35)
       if (p.overlays.showLabels) {
         ctx.save();
-        const fontSize = Math.max(9, Math.round(10.5 * dpr));
+        const basePx = cells.length > 50 ? 8.2 : cells.length > 30 ? 9.2 : 10.5;
+        const fontSize = Math.max(8, Math.round(basePx * dpr));
         ctx.font = `500 ${fontSize}px "JetBrains Mono", monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';

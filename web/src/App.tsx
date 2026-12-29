@@ -68,7 +68,11 @@ export function App() {
     useState<SpaceModelKey>('dfine-nano');
   const [spaceModels, setSpaceModels] =
     useState<SpaceModelMeta[]>(DEFAULT_SPACE_MODELS);
-  const [confidence, setConfidence] = useState<number>(0.35);
+  const [confidence, setConfidence] = useState<number>(0.25);
+  const [sahiTiled, setSahiTiled] = useState<boolean>(true);
+  const [mediaAspect, setMediaAspect] = useState<number>(16 / 9);
+  const viewportWrapRef = useRef<HTMLElement | null>(null);
+  const [stageBox, setStageBox] = useState<{ w: number; h: number } | null>(null);
 
   const [visionStatus, setVisionStatus] = useState<VisionStatus>({
     state: 'idle',
@@ -180,6 +184,41 @@ export function App() {
     void handleCheckSpace();
   }, [handleCheckSpace]);
 
+  // Keep media stage locked to exact natural aspect ratio inside <main> (zero stretching/compression)
+  useEffect(() => {
+    const el = viewportWrapRef.current;
+    if (!el) return;
+
+    const recompute = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 10 || rect.height < 10) return;
+      const isDesktop = window.innerWidth >= 1024;
+      if (!isDesktop) {
+        const w = rect.width;
+        const h = Math.min(window.innerHeight * 0.65, w / mediaAspect);
+        setStageBox({ w: Math.round(h * mediaAspect), h: Math.round(h) });
+        return;
+      }
+      const containerAspect = rect.width / rect.height;
+      if (containerAspect > mediaAspect) {
+        const h = rect.height;
+        setStageBox({ w: Math.round(h * mediaAspect), h: Math.round(h) });
+      } else {
+        const w = rect.width;
+        setStageBox({ w: Math.round(w), h: Math.round(w / mediaAspect) });
+      }
+    };
+
+    recompute();
+    const ro = new ResizeObserver(recompute);
+    ro.observe(el);
+    window.addEventListener('resize', recompute);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', recompute);
+    };
+  }, [mediaAspect, sidebarOpen]);
+
   // Load browser SOTA model when entering browser inference backend
   useEffect(() => {
     if (sourceMode !== 'simulation' && inferenceBackend === 'browser') {
@@ -243,7 +282,13 @@ export function App() {
       });
       try {
         if (isImg) {
-          const res = await analyzeImageOnSpace(spaceUrl, file, key, confidence);
+          const res = await analyzeImageOnSpace(
+            spaceUrl,
+            file,
+            key,
+            confidence,
+            sahiTiled
+          );
           latestDetectionsRef.current = res.detections;
           setInferenceMs(res.inferenceMs);
           setSpaceModelLabel(res.model);
@@ -255,6 +300,7 @@ export function App() {
             key,
             6,
             confidence,
+            sahiTiled,
             (ev) => {
               setStreamProgress(ev);
               if (ev.lastInferenceMs > 0) setInferenceMs(ev.lastInferenceMs);
@@ -281,7 +327,7 @@ export function App() {
         setStreamProgress(null);
       }
     },
-    [confidence, spaceUrl]
+    [confidence, sahiTiled, spaceUrl]
   );
 
   // Switch between bundled real CCTV feeds (Shibuya, PETS 2009, Corridor, Aisle)
@@ -439,46 +485,67 @@ export function App() {
           } • ${(visionStatus.device ?? 'WEBGPU').toUpperCase()}`;
 
   return (
-    <div className="flex h-[100dvh] w-screen overflow-hidden bg-[#090a0c]">
+    <div className="flex min-h-[100dvh] lg:h-[100dvh] w-full flex-col lg:flex-row lg:overflow-hidden bg-[#060709]">
       <video ref={videoRef} playsInline muted className="hidden" />
 
-      {/* Main Tactical Viewport */}
-      <main className="relative flex-1 overflow-hidden bg-[#090a0c]">
-        <ViewportCanvas
-          sourceMode={sourceMode}
-          inferenceBackend={inferenceBackend}
-          videoEl={videoEl}
-          imageEl={imageEl}
-          visionClient={visionClientRef.current}
-          latestDetectionsRef={latestDetectionsRef}
-          spaceAnalysis={spaceAnalysis}
-          calibration={calibration}
-          config={config}
-          confidence={confidence}
-          overlays={overlays}
-          paused={paused}
-          simCount={simCount}
-          resetCounter={resetCounter}
-          selectedTrackId={selectedTrackId}
-          onSelectTrack={setSelectedTrackId}
-          contactGraphRef={contactGraphRef}
-          onFrameSnapshot={({ telemetry: t, selectedCell: sc, trace: tr }) => {
-            setTelemetry(t);
-            setSelectedCell(sc);
-            setTrace(tr);
-            const now = performance.now();
-            if (now - lastTimelineSampleRef.current > 450) {
-              lastTimelineSampleRef.current = now;
-              setTimeline((prev) => {
-                const next = [
-                  ...prev,
-                  { contacts: t.activeContacts, barIndex: t.barIndex },
-                ];
-                return next.length > 56 ? next.slice(next.length - 56) : next;
-              });
-            }
-          }}
-        />
+      {/* Responsive Aspect-Preserving Tactical Viewport */}
+      <main
+        ref={viewportWrapRef}
+        className="relative flex w-full lg:flex-1 items-center justify-center overflow-hidden bg-[#060709] min-h-[280px] sm:min-h-[380px] lg:min-h-0"
+      >
+        <div
+          className="relative overflow-hidden bg-[#090a0c] shadow-2xl"
+          style={
+            stageBox
+              ? { width: `${stageBox.w}px`, height: `${stageBox.h}px` }
+              : { width: '100%', aspectRatio: String(mediaAspect) }
+          }
+        >
+          <ViewportCanvas
+            sourceMode={sourceMode}
+            inferenceBackend={inferenceBackend}
+            videoEl={videoEl}
+            imageEl={imageEl}
+            visionClient={visionClientRef.current}
+            latestDetectionsRef={latestDetectionsRef}
+            spaceAnalysis={spaceAnalysis}
+            calibration={calibration}
+            config={config}
+            confidence={confidence}
+            overlays={overlays}
+            paused={paused}
+            simCount={simCount}
+            resetCounter={resetCounter}
+            selectedTrackId={selectedTrackId}
+            onSelectTrack={setSelectedTrackId}
+            onMediaAspectChange={setMediaAspect}
+            contactGraphRef={contactGraphRef}
+            onFrameSnapshot={({ telemetry: t, selectedCell: sc, trace: tr }) => {
+              setTelemetry(t);
+              setSelectedCell(sc);
+              setTrace(tr);
+              const now = performance.now();
+              if (now - lastTimelineSampleRef.current > 450) {
+                lastTimelineSampleRef.current = now;
+                setTimeline((prev) => {
+                  const next = [
+                    ...prev,
+                    { contacts: t.activeContacts, barIndex: t.barIndex },
+                  ];
+                  return next.length > 56 ? next.slice(next.length - 56) : next;
+                });
+              }
+            }}
+          />
+
+          {calibrating && (
+            <CalibrationOverlay
+              calibration={calibration}
+              onChange={setCalibration}
+              onDone={() => setCalibrating(false)}
+            />
+          )}
+        </div>
 
         <HudOverlay
           telemetry={telemetry}
@@ -487,19 +554,11 @@ export function App() {
           inferenceMs={sourceMode === 'simulation' ? null : inferenceMs}
         />
 
-        {calibrating && (
-          <CalibrationOverlay
-            calibration={calibration}
-            onChange={setCalibration}
-            onDone={() => setCalibrating(false)}
-          />
-        )}
-
         <button
           type="button"
           onClick={() => setSidebarOpen((v) => !v)}
           title={sidebarOpen ? 'Hide controls' : 'Show controls'}
-          className="absolute top-4 right-4 z-20 rounded-md border border-white/15 bg-black/70 p-2 text-zinc-200 backdrop-blur-md hover:bg-zinc-900 hover:text-white transition-colors"
+          className="hidden lg:flex absolute top-4 right-4 z-20 rounded-md border border-white/15 bg-black/70 p-2 text-zinc-200 backdrop-blur-md hover:bg-zinc-900 hover:text-white transition-colors"
         >
           {sidebarOpen ? (
             <PanelRightClose className="h-4 w-4" />
@@ -535,6 +594,8 @@ export function App() {
           spaceModels={spaceModels}
           confidence={confidence}
           onConfidenceChange={setConfidence}
+          sahiTiled={sahiTiled}
+          onSahiTiledChange={setSahiTiled}
           visionStatus={visionStatus}
           spaceUrl={spaceUrl}
           onSpaceUrlChange={setSpaceUrl}

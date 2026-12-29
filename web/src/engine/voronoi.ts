@@ -148,11 +148,32 @@ export function computeMetricVoronoi(
   const n = tracks.length;
   if (n === 0) return [];
 
+  // Expand clipping ROI gently to encompass pedestrians slightly outside the 4-pt calibration quad
+  // (avoiding 0.00m² edge clips while bounding horizon outliers)
+  const maxMargin = Math.max(6, maxRadiusM * 2);
+  let minX = roiBounds.minX;
+  let minY = roiBounds.minY;
+  let maxX = roiBounds.maxX;
+  let maxY = roiBounds.maxY;
+  for (const t of tracks) {
+    if (
+      t.worldPos.x >= roiBounds.minX - maxMargin &&
+      t.worldPos.x <= roiBounds.maxX + maxMargin &&
+      t.worldPos.y >= roiBounds.minY - maxMargin &&
+      t.worldPos.y <= roiBounds.maxY + maxMargin
+    ) {
+      minX = Math.min(minX, t.worldPos.x - 0.5);
+      minY = Math.min(minY, t.worldPos.y - 0.5);
+      maxX = Math.max(maxX, t.worldPos.x + 0.5);
+      maxY = Math.max(maxY, t.worldPos.y + 0.5);
+    }
+  }
+
   const roiPolygonCCW: Point2D[] = [
-    { x: roiBounds.minX, y: roiBounds.minY },
-    { x: roiBounds.maxX, y: roiBounds.minY },
-    { x: roiBounds.maxX, y: roiBounds.maxY },
-    { x: roiBounds.minX, y: roiBounds.maxY },
+    { x: minX, y: minY },
+    { x: maxX, y: minY },
+    { x: maxX, y: maxY },
+    { x: minX, y: maxY },
   ];
 
   // Single pedestrian edge case: clipped circle inside ROI
@@ -188,10 +209,10 @@ export function computeMetricVoronoi(
   const pad = maxRadiusM * 2;
   const delaunay = new Delaunay(coords);
   const voronoi = delaunay.voronoi([
-    roiBounds.minX - pad,
-    roiBounds.minY - pad,
-    roiBounds.maxX + pad,
-    roiBounds.maxY + pad,
+    minX - pad,
+    minY - pad,
+    maxX + pad,
+    maxY + pad,
   ]);
 
   const cells: VoronoiCellData[] = [];

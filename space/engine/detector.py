@@ -119,15 +119,12 @@ class SotaPersonDetector:
         )
         self._model.eval()
 
-    @torch.inference_mode()
-    def detect(
-        self, image_rgb: np.ndarray, confidence: float = 0.35
-    ) -> Tuple[List[PersonDetection], float]:
-        """Runs SOTA person detection on HxWx3 RGB numpy array; returns (detections, inference_ms)."""
-        t0 = time.perf_counter()
+    def _detect_single(
+        self, image_rgb: np.ndarray, confidence: float
+    ) -> List[PersonDetection]:
         h, w = image_rgb.shape[:2]
         if h == 0 or w == 0:
-            return [], 0.0
+            return []
 
         pil_img = Image.fromarray(image_rgb)
         out: List[PersonDetection] = []
@@ -148,7 +145,7 @@ class SotaPersonDetector:
                         score=float(score),
                     )
                 )
-            return out, (time.perf_counter() - t0) * 1000.0
+            return out
 
         assert self._processor is not None and self._model is not None
         inputs = self._processor(images=pil_img, return_tensors="pt").to(self.device)
@@ -175,7 +172,76 @@ class SotaPersonDetector:
                     score=float(score),
                 )
             )
-        return out, (time.perf_counter() - t0) * 1000.0
+        return out
+
+    @staticmethod
+    def _nms_merge(dets: List[PersonDetection], iou_thresh: float = 0.5) -> List[PersonDetection]:
+        if len(dets) <= 1:
+            return dets
+        ordered = sorted(dets, key=lambda d: d.score, reverse=True)
+        kept: List[PersonDetection] = []
+        for cand in ordered:
+            ca = max(0.0, cand.xmax - cand.xmin) * max(0.0, cand.ymax - cand.ymin)
+            suppressed = False
+            for k in kept:
+                ix1 = max(cand.xmin, k.xmin)
+                iy1 = max(cand.ymin, k.ymin)
+                ix2 = min(cand.xmax, k.xmax)
+                iy2 = min(cand.ymax, k.ymax)
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                if inter <= 0.0:
+                    continue
+                ka = max(0.0, k.xmax - k.xmin) * max(0.0, k.ymax - k.ymin)
+                union = ca + ka - inter
+                # Suppress if IoU is high OR candidate is almost fully contained inside a stronger box
+                if (union > 0 and inter / union >= iou_thresh) or (ca > 0 and inter / ca >= 0.85):
+                    suppressed = True
+                    break
+            if not suppressed:
+                kept.append(cand)
+        return kept
+
+    @torch.inference_mode()
+    def detect(
+        self,
+        image_rgb: np.ndarray,
+        confidence: float = 0.35,
+        tiled: bool = False,
+    ) -> Tuple[List[PersonDetection], float]:
+        """Runs SOTA person detection (optionally with SAHI 2x2 overlapping tiles for dense crowds)."""
+        t0 = time.perf_counter()
+        h, w = image_rgb.shape[:2]
+        if h == 0 or w == 0:
+            return [], 0.0
+
+        dets = self._detect_single(image_rgb, confidence)
+
+        if tiled and w >= 480 and h >= 270:
+            # SAHI 2x2 overlapping tiles (20% overlap) to recover small distant pedestrians in dense scrambles
+            overlap = 0.20
+            tw = int(round(w * (0.5 + overlap * 0.5)))
+            th = int(round(h * (0.5 + overlap * 0.5)))
+            xs = [0, max(0, w - tw)]
+            ys = [0, max(0, h - th)]
+            merged = list(dets)
+            for y0 in ys:
+                for x0 in xs:
+                    crop = image_rgb[y0 : y0 + th, x0 : x0 + tw]
+                    ch, cw = crop.shape[:2]
+                    tile_dets = self._detect_single(crop, confidence)
+                    for td in tile_dets:
+                        merged.append(
+                            PersonDetection(
+                                xmin=(x0 + td.xmin * cw) / w,
+                                ymin=(y0 + td.ymin * ch) / h,
+                                xmax=(x0 + td.xmax * cw) / w,
+                                ymax=(y0 + td.ymax * ch) / h,
+                                score=td.score,
+                            )
+                        )
+            dets = self._nms_merge(merged, iou_thresh=0.48)
+
+        return dets, (time.perf_counter() - t0) * 1000.0
 
 
 class DetectorManager:

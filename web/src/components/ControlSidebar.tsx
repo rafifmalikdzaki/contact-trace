@@ -54,6 +54,8 @@ interface ControlSidebarProps {
   spaceModels: SpaceModelMeta[];
   confidence: number;
   onConfidenceChange: (v: number) => void;
+  sahiTiled: boolean;
+  onSahiTiledChange: (v: boolean) => void;
   visionStatus: VisionStatus;
   spaceUrl: string;
   onSpaceUrlChange: (url: string) => void;
@@ -105,6 +107,8 @@ export function ControlSidebar(props: ControlSidebarProps) {
     spaceModels,
     confidence,
     onConfidenceChange,
+    sahiTiled,
+    onSahiTiledChange,
     visionStatus,
     spaceUrl,
     onSpaceUrlChange,
@@ -144,7 +148,7 @@ export function ControlSidebar(props: ControlSidebarProps) {
   const activeSpaceModel = spaceModels.find((m) => m.key === spaceModelKey);
 
   return (
-    <aside className="flex h-full w-full sm:w-[356px] flex-col border-l border-zinc-800/90 bg-[#0c0e12] text-zinc-200">
+    <aside className="flex w-full lg:w-[348px] xl:w-[368px] lg:h-full shrink-0 flex-col border-t lg:border-t-0 lg:border-l border-zinc-800/90 bg-[#0c0e12] text-zinc-200">
       {/* Header with Live Native Space Status */}
       <div className="border-b border-zinc-800/90 px-4 py-3 space-y-2">
         <div className="flex items-center justify-between">
@@ -230,7 +234,7 @@ export function ControlSidebar(props: ControlSidebarProps) {
       </div>
 
       {/* Scrollable Controls */}
-      <div className="flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
+      <div className="flex-1 space-y-4 lg:overflow-y-auto px-4 py-3.5">
         {/* 1. Source Stream */}
         <section className="space-y-2">
           <div className="font-mono text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -435,6 +439,16 @@ export function ControlSidebar(props: ControlSidebarProps) {
                     className="w-full accent-sky-400"
                   />
                 </div>
+
+                <label className="flex cursor-pointer items-center justify-between rounded border border-zinc-800 bg-zinc-950/70 px-2 py-1.5 text-[10px] text-zinc-300">
+                  <span>Dense Crowd Tiling (SAHI 2×2)</span>
+                  <input
+                    type="checkbox"
+                    checked={sahiTiled}
+                    onChange={(e) => onSahiTiledChange(e.target.checked)}
+                    className="accent-sky-400"
+                  />
+                </label>
 
                 {showEndpointInput && (
                   <input

@@ -108,6 +108,7 @@ async def analyze_frame(
     file: UploadFile = File(...),
     confidence: float = Form(0.35),
     model_key: str = Form(DEFAULT_MODEL_KEY),
+    tiled: bool = Form(False),
 ) -> dict:
     raw = await file.read()
     try:
@@ -116,11 +117,12 @@ async def analyze_frame(
         raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
     detector = _manager.get(model_key)
-    dets, inf_ms = detector.detect(np.array(img), confidence=confidence)
+    dets, inf_ms = detector.detect(np.array(img), confidence=confidence, tiled=tiled)
     return {
         "model": detector.model_name,
         "modelKey": detector.spec.key,
         "device": detector.device,
+        "tiled": tiled,
         "inferenceMs": round(inf_ms, 1),
         "count": len(dets),
         "detections": [d.to_dict() for d in dets],
@@ -134,6 +136,7 @@ async def analyze_video(
     confidence: float = Form(0.35),
     max_frames: int = Form(120),
     model_key: str = Form(DEFAULT_MODEL_KEY),
+    tiled: bool = Form(False),
 ) -> dict:
     raw = await file.read()
     if len(raw) > 80 * 1024 * 1024:
@@ -161,7 +164,7 @@ async def analyze_video(
                 break
             if idx % stride == 0:
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                dets, _ = detector.detect(rgb, confidence=confidence)
+                dets, _ = detector.detect(rgb, confidence=confidence, tiled=tiled)
                 frames.append(
                     {
                         "timeSec": round(idx / src_fps, 3),
@@ -178,6 +181,7 @@ async def analyze_video(
         "sampledFrames": len(frames),
         "model": detector.model_name,
         "modelKey": detector.spec.key,
+        "tiled": tiled,
         "frames": frames,
     }
 
@@ -189,6 +193,7 @@ async def analyze_video_stream(
     confidence: float = Form(0.35),
     max_frames: int = Form(120),
     model_key: str = Form(DEFAULT_MODEL_KEY),
+    tiled: bool = Form(False),
 ) -> StreamingResponse:
     """Streams NDJSON frame-by-frame SOTA detections with real-time progress telemetry."""
     raw = await file.read()
@@ -203,8 +208,9 @@ async def analyze_video_stream(
 
     def event_stream() -> Iterator[bytes]:
         try:
+            mode_tag = "SAHI 2x2 Tiled" if tiled else "Standard"
             yield (
-                json.dumps({"type": "status", "message": f"Loading {model_key} on {_manager.device.upper()}..."})
+                json.dumps({"type": "status", "message": f"Loading {model_key} ({mode_tag}) on {_manager.device.upper()}..."})
                 + "\n"
             ).encode()
 
@@ -230,7 +236,7 @@ async def analyze_video_stream(
                         "fps": round(src_fps, 2),
                         "totalFrames": total_frames,
                         "expectedSamples": expected,
-                        "model": detector.model_name,
+                        "model": f"{detector.model_name} • SAHI 2x2" if tiled else detector.model_name,
                         "modelKey": detector.spec.key,
                     }
                 )
@@ -245,7 +251,7 @@ async def analyze_video_stream(
                     break
                 if idx % stride == 0:
                     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                    dets, inf_ms = detector.detect(rgb, confidence=confidence)
+                    dets, inf_ms = detector.detect(rgb, confidence=confidence, tiled=tiled)
                     sampled += 1
                     yield (
                         json.dumps(
@@ -269,7 +275,7 @@ async def analyze_video_stream(
                     {
                         "type": "done",
                         "sampledFrames": sampled,
-                        "model": detector.model_name,
+                        "model": f"{detector.model_name} • SAHI 2x2" if tiled else detector.model_name,
                         "modelKey": detector.spec.key,
                     }
                 )
