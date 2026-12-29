@@ -22,8 +22,8 @@ export function HudOverlay({
 
   return (
     <>
-      {/* Top-Left Tactical Telemetry HUD (faithful to reference overlay) */}
-      <div className="pointer-events-none absolute top-4 left-5 z-20 select-none font-mono tracking-tight">
+      {/* Top-Left Tactical Telemetry HUD (faithful to reference overlay with adaptive contrast) */}
+      <div className="pointer-events-none absolute top-4 left-4 z-20 select-none rounded-lg border border-white/10 bg-black/55 px-3.5 py-2.5 font-mono tracking-tight backdrop-blur-sm">
         <div
           className="text-2xl sm:text-3xl font-semibold leading-none text-[#e85a4f]"
           style={{ textShadow: '0 1px 10px rgba(0,0,0,0.85)' }}

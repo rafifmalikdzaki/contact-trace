@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PanelRightClose, PanelRightOpen } from 'lucide-react';
-import {
-  createDefaultCalibration,
-  createPets2009Calibration,
-} from './engine/homography';
+import { createDefaultCalibration } from './engine/homography';
+import { CCTV_FEEDS, type CctvFeedId } from './engine/cctvFeeds';
 import { ContactGraphEngine, DEFAULT_CONTACT_CONFIG } from './engine/contactGraph';
 import type {
   ContactTraceConfig,
@@ -100,6 +98,9 @@ export function App() {
   const [imageEl, setImageEl] = useState<HTMLImageElement | null>(null);
   const [mediaFileName, setMediaFileName] = useState<string | null>(null);
   const [mediaIsImage, setMediaIsImage] = useState(false);
+  const [activeCctvFeedId, setActiveCctvFeedId] = useState<CctvFeedId | null>(
+    IS_NATIVE_HF_SPACE ? 'shibuya' : null
+  );
   const [paused, setPaused] = useState(false);
   const [simCount, setSimCount] = useState(48);
   const [resetCounter, setResetCounter] = useState(0);
@@ -107,7 +108,7 @@ export function App() {
 
   // Geometry & contact tracing configuration
   const [calibration, setCalibration] = useState<HomographyCalibration>(() =>
-    IS_NATIVE_HF_SPACE ? createPets2009Calibration() : createDefaultCalibration()
+    IS_NATIVE_HF_SPACE ? CCTV_FEEDS[0].calibration : createDefaultCalibration()
   );
   const [calibrating, setCalibrating] = useState(false);
   const [config, setConfig] = useState<ContactTraceConfig>(
@@ -283,31 +284,37 @@ export function App() {
     [confidence, spaceUrl]
   );
 
-  // Instant Real PETS 2009 CCTV sample (loads bundled real D-FINE tracks immediately!)
-  const handleLoadSampleCCTV = useCallback(async () => {
-    const sampleCal = createPets2009Calibration();
-    setCalibration(sampleCal);
+  // Switch between bundled real CCTV feeds (Shibuya, PETS 2009, Corridor, Aisle)
+  const handleSelectCctvFeed = useCallback(async (feedId: CctvFeedId) => {
+    const feed = CCTV_FEEDS.find((f) => f.id === feedId) ?? CCTV_FEEDS[0];
+    setActiveCctvFeedId(feed.id);
+    setCalibration(feed.calibration);
+    setConfidence(feed.defaultConfidence);
+    setConfig((prev) => ({
+      ...prev,
+      maxVoronoiRadiusM: feed.defaultMaxVoronoiRadiusM,
+    }));
     setSourceMode('video');
     setImageEl(null);
     setMediaIsImage(false);
-    setMediaFileName('cctv-plaza.mp4 (PETS 2009)');
+    setMediaFileName(`${feed.camCode} • ${feed.name} (${feed.location})`);
     setResetCounter((c) => c + 1);
     setTimeline([]);
+    setSpaceAnalysis(null);
 
-    const sampleUrl = './samples/cctv-plaza.mp4';
     const vid = videoRef.current;
     if (vid) {
       vid.srcObject = null;
-      vid.src = sampleUrl;
+      vid.src = feed.videoUrl;
       vid.loop = true;
       vid.muted = true;
       vid.play().catch(() => {});
       setVideoEl(vid);
     }
 
-    // Load pre-computed real D-FINE detections immediately (0ms wait)
+    // Load pre-computed real D-FINE SOTA detections immediately (0ms wait)
     try {
-      const jsonResp = await fetch('./samples/cctv-plaza-dfine.json');
+      const jsonResp = await fetch(feed.precomputedJsonUrl);
       if (jsonResp.ok) {
         const cached = (await jsonResp.json()) as SpaceVideoAnalysisResponse;
         setSpaceAnalysis(cached);
@@ -317,11 +324,11 @@ export function App() {
       // Fallback gracefully if precomputed JSON unavailable
     }
 
-    // Also stage File blob so user can re-run live with another model or export MP4
+    // Stage File blob so user can re-run live with another SOTA model or export MP4
     try {
-      const resp = await fetch(sampleUrl);
+      const resp = await fetch(feed.videoUrl);
       const blob = await resp.blob();
-      currentMediaFileRef.current = new File([blob], 'cctv-plaza.mp4', {
+      currentMediaFileRef.current = new File([blob], `${feed.id}.mp4`, {
         type: 'video/mp4',
       });
     } catch {
@@ -329,19 +336,20 @@ export function App() {
     }
   }, []);
 
-  // Auto-load real PETS 2009 CCTV immediately when opened natively on Hugging Face Spaces
+  // Auto-load Shibuya Scramble Crossing immediately on Hugging Face Spaces
   const didAutoLoadSpaceSample = useRef(false);
   useEffect(() => {
     if (IS_NATIVE_HF_SPACE && !didAutoLoadSpaceSample.current) {
       didAutoLoadSpaceSample.current = true;
-      void handleLoadSampleCCTV();
+      void handleSelectCctvFeed('shibuya');
     }
-  }, [handleLoadSampleCCTV]);
+  }, [handleSelectCctvFeed]);
 
   const handleUploadMedia = useCallback(
     async (file: File) => {
       const isImg = file.type.startsWith('image/');
       currentMediaFileRef.current = file;
+      setActiveCctvFeedId(null);
       setMediaFileName(file.name);
       setMediaIsImage(isImg);
       setSpaceAnalysis(null);
@@ -515,7 +523,7 @@ export function App() {
             } else if (mode === 'simulation') {
               setCalibration(createDefaultCalibration());
             } else if (mode === 'video' && !mediaFileName) {
-              void handleLoadSampleCCTV();
+              void handleSelectCctvFeed('shibuya');
             }
           }}
           inferenceBackend={inferenceBackend}
@@ -534,7 +542,8 @@ export function App() {
           spaceDevice={spaceDevice}
           onCheckSpace={handleCheckSpace}
           onUploadMedia={handleUploadMedia}
-          onLoadSampleCCTV={handleLoadSampleCCTV}
+          activeCctvFeedId={activeCctvFeedId}
+          onSelectCctvFeed={handleSelectCctvFeed}
           onRunSpaceStream={handleRunSpaceStream}
           onRenderMp4={handleRenderMp4}
           isAnalyzingSpace={isAnalyzingSpace}

@@ -11,10 +11,10 @@ import {
   Play,
   RotateCcw,
   SlidersHorizontal,
-  Sparkles,
   Upload,
   Video,
 } from 'lucide-react';
+import { CCTV_FEEDS, type CctvFeedId } from '../engine/cctvFeeds';
 import {
   BROWSER_MODELS,
   IS_NATIVE_HF_SPACE,
@@ -61,7 +61,8 @@ interface ControlSidebarProps {
   spaceDevice: string;
   onCheckSpace: () => void;
   onUploadMedia: (file: File) => void;
-  onLoadSampleCCTV: () => void;
+  activeCctvFeedId: CctvFeedId | null;
+  onSelectCctvFeed: (id: CctvFeedId) => void;
   onRunSpaceStream: () => void;
   onRenderMp4: () => void;
   isAnalyzingSpace: boolean;
@@ -111,7 +112,8 @@ export function ControlSidebar(props: ControlSidebarProps) {
     spaceDevice,
     onCheckSpace,
     onUploadMedia,
-    onLoadSampleCCTV,
+    activeCctvFeedId,
+    onSelectCctvFeed,
     onRunSpaceStream,
     onRenderMp4,
     isAnalyzingSpace,
@@ -280,18 +282,13 @@ export function ControlSidebar(props: ControlSidebarProps) {
 
           {sourceMode === 'video' && (
             <div className="space-y-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5">
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={onLoadSampleCCTV}
-                  className="flex items-center justify-center gap-1.5 rounded-md border border-[#e85a4f]/50 bg-[#e85a4f]/15 px-2 py-1.5 font-mono text-[10px] font-medium text-red-200 hover:bg-[#e85a4f]/25 transition-colors"
-                >
-                  <Sparkles className="h-3 w-3 text-[#e85a4f]" />
-                  PETS 2009 CCTV
-                </button>
-                <label className="flex cursor-pointer items-center justify-center gap-1.5 rounded-md border border-dashed border-zinc-700 bg-zinc-950/70 px-2 py-1.5 font-mono text-[10px] text-zinc-300 hover:border-sky-400/60 hover:text-white transition-colors">
-                  <Upload className="h-3 w-3 text-sky-400" />
-                  <span>Video / Photo</span>
+              <div className="flex items-center justify-between font-mono text-[10px]">
+                <span className="text-zinc-400 uppercase tracking-wider">
+                  Live CCTV Feeds
+                </span>
+                <label className="flex cursor-pointer items-center gap-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[10px] text-sky-300 hover:border-sky-400/60 hover:text-white transition-colors">
+                  <Upload className="h-2.5 w-2.5" />
+                  <span>Upload MP4 / Photo</span>
                   <input
                     type="file"
                     accept="video/*,image/*"
@@ -304,8 +301,47 @@ export function ControlSidebar(props: ControlSidebarProps) {
                 </label>
               </div>
 
+              <div className="grid grid-cols-2 gap-1.5">
+                {CCTV_FEEDS.map((feed) => {
+                  const selected = activeCctvFeedId === feed.id;
+                  return (
+                    <button
+                      key={feed.id}
+                      type="button"
+                      onClick={() => onSelectCctvFeed(feed.id)}
+                      className={`rounded-md border px-2 py-1.5 text-left font-mono transition-colors ${
+                        selected
+                          ? 'border-[#e85a4f]/75 bg-[#e85a4f]/15 text-white'
+                          : 'border-zinc-800 bg-zinc-950/75 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-[9px]">
+                        <span
+                          className={
+                            selected
+                              ? 'text-[#f06558] font-semibold'
+                              : 'text-zinc-500'
+                          }
+                        >
+                          {feed.camCode}
+                        </span>
+                        {selected && (
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#e85a4f] animate-pulse" />
+                        )}
+                      </div>
+                      <div className="truncate text-[10px] font-medium leading-tight mt-0.5">
+                        {feed.name}
+                      </div>
+                      <div className="truncate text-[9px] text-zinc-400">
+                        {feed.location}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
               {mediaFileName && (
-                <div className="flex items-center justify-between font-mono text-[10px] text-zinc-400 px-0.5">
+                <div className="flex items-center justify-between font-mono text-[10px] text-zinc-400 px-0.5 pt-0.5">
                   <span className="truncate">{mediaFileName}</span>
                   <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] uppercase text-zinc-300">
                     {mediaIsImage ? 'IMAGE' : 'VIDEO'}
