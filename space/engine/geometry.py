@@ -126,13 +126,26 @@ def clip_polygon_convex(
     return output
 
 
-def compute_clipped_voronoi_areas(
+@dataclass
+class VoronoiCell:
+    track_id: int
+    world_polygon: List[Tuple[float, float]]
+    image_polygon: List[Tuple[float, float]]
+    area_sqm: float
+    effective_radius_m: float
+    nearest_dist_m: float
+    zone: str
+
+
+def compute_clipped_voronoi_cells(
+    track_ids: Sequence[int],
     world_points: np.ndarray,
+    h_inv: np.ndarray,
     width_m: float,
     height_m: float,
     max_radius_m: float = 3.6,
-) -> List[float]:
-    """Computes radius- and ROI-clipped Voronoi personal-space areas (m²) for N points."""
+) -> List[VoronoiCell]:
+    """Computes full radius- and ROI-clipped Voronoi polygons projected back to image space."""
     n = len(world_points)
     if n == 0:
         return []
@@ -144,9 +157,8 @@ def compute_clipped_voronoi_areas(
         (0.0, height_m),
     ]
 
+    raw_polys: List[List[Tuple[float, float]]] = []
     if n < 4:
-        # Handle 1..3 points cleanly via half-plane bisector clipping on the personal circle
-        areas: List[float] = []
         for i in range(n):
             px, py = float(world_points[i, 0]), float(world_points[i, 1])
             poly = clip_polygon_convex(circle_polygon(px, py, max_radius_m), roi_ccw)
@@ -155,9 +167,8 @@ def compute_clipped_voronoi_areas(
                     continue
                 qx, qy = float(world_points[j, 0]), float(world_points[j, 1])
                 mx, my = 0.5 * (px + qx), 0.5 * (py + qy)
-                # Keep half-plane containing P: (x - m) . (p - q) >= 0
                 nx, ny = px - qx, py - qy
-                tx, ty = ny, -nx  # edge tangent so P is on the left
+                tx, ty = ny, -nx
                 big = 1e4
                 half_plane = [
                     (mx - tx * big, my - ty * big),
@@ -166,42 +177,83 @@ def compute_clipped_voronoi_areas(
                     (mx - tx * big + nx * big, my - ty * big + ny * big),
                 ]
                 poly = clip_polygon_convex(poly, half_plane)
-            areas.append(polygon_area(poly))
-        return areas
+            raw_polys.append(poly)
+    else:
+        pad = max(width_m, height_m) * 2.0
+        dummies = np.array(
+            [
+                [-pad, -pad],
+                [width_m + pad, -pad],
+                [width_m + pad, height_m + pad],
+                [-pad, height_m + pad],
+            ],
+            dtype=np.float64,
+        )
+        vor = Voronoi(np.vstack([world_points.astype(np.float64), dummies]))
+        for i in range(n):
+            verts_idx = vor.regions[vor.point_region[i]]
+            if not verts_idx or -1 in verts_idx:
+                poly = circle_polygon(float(world_points[i, 0]), float(world_points[i, 1]), max_radius_m)
+            else:
+                poly = [(float(vor.vertices[v, 0]), float(vor.vertices[v, 1])) for v in verts_idx]
+                signed = sum(
+                    poly[k][0] * poly[(k + 1) % len(poly)][1]
+                    - poly[(k + 1) % len(poly)][0] * poly[k][1]
+                    for k in range(len(poly))
+                )
+                if signed < 0:
+                    poly.reverse()
+            circ = circle_polygon(float(world_points[i, 0]), float(world_points[i, 1]), max_radius_m)
+            raw_polys.append(clip_polygon_convex(clip_polygon_convex(poly, circ), roi_ccw))
 
-    # Mirror points across far bounding box so all interior Voronoi cells are finite
-    pad = max(width_m, height_m) * 2.0
-    dummies = np.array(
-        [
-            [-pad, -pad],
-            [width_m + pad, -pad],
-            [width_m + pad, height_m + pad],
-            [-pad, height_m + pad],
-        ],
-        dtype=np.float64,
-    )
-    all_pts = np.vstack([world_points.astype(np.float64), dummies])
-    vor = Voronoi(all_pts)
-
-    areas = []
+    cells: List[VoronoiCell] = []
     for i in range(n):
-        region_idx = vor.point_region[i]
-        verts_idx = vor.regions[region_idx]
-        if not verts_idx or -1 in verts_idx:
-            poly = circle_polygon(float(world_points[i, 0]), float(world_points[i, 1]), max_radius_m)
+        poly = raw_polys[i]
+        area = polygon_area(poly)
+        if poly:
+            img_arr = apply_homography(h_inv, np.array(poly, dtype=np.float64))
+            img_poly = [(float(p[0]), float(p[1])) for p in img_arr]
         else:
-            poly = [(float(vor.vertices[v, 0]), float(vor.vertices[v, 1])) for v in verts_idx]
-            # Ensure CCW winding
-            signed = sum(
-                poly[k][0] * poly[(k + 1) % len(poly)][1]
-                - poly[(k + 1) % len(poly)][0] * poly[k][1]
-                for k in range(len(poly))
+            img_poly = []
+
+        nearest = max_radius_m * 2.0
+        for j in range(n):
+            if i == j:
+                continue
+            d = math.hypot(
+                float(world_points[i, 0] - world_points[j, 0]),
+                float(world_points[i, 1] - world_points[j, 1]),
             )
-            if signed < 0:
-                poly.reverse()
+            if d < nearest:
+                nearest = d
 
-        circ = circle_polygon(float(world_points[i, 0]), float(world_points[i, 1]), max_radius_m)
-        clipped = clip_polygon_convex(clip_polygon_convex(poly, circ), roi_ccw)
-        areas.append(polygon_area(clipped))
+        cells.append(
+            VoronoiCell(
+                track_id=int(track_ids[i]),
+                world_polygon=poly,
+                image_polygon=img_poly,
+                area_sqm=area,
+                effective_radius_m=math.sqrt(area / math.pi) if area > 0 else 0.0,
+                nearest_dist_m=nearest,
+                zone=classify_proxemic_zone(nearest),
+            )
+        )
+    return cells
 
-    return areas
+
+def compute_clipped_voronoi_areas(
+    world_points: np.ndarray,
+    width_m: float,
+    height_m: float,
+    max_radius_m: float = 3.6,
+) -> List[float]:
+    """Computes radius- and ROI-clipped Voronoi personal-space areas (m²) for N points."""
+    cells = compute_clipped_voronoi_cells(
+        track_ids=list(range(len(world_points))),
+        world_points=world_points,
+        h_inv=np.eye(3, dtype=np.float64),
+        width_m=width_m,
+        height_m=height_m,
+        max_radius_m=max_radius_m,
+    )
+    return [c.area_sqm for c in cells]

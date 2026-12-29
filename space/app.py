@@ -1,37 +1,42 @@
-"""FastAPI service for Hugging Face Spaces SOTA pedestrian detection & contact tracing."""
+"""FastAPI service for Hugging Face Spaces SOTA pedestrian detection, streaming analysis, and MP4 export."""
 
 from __future__ import annotations
 
 import io
+import json
 import os
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Iterator
 
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
+from starlette.background import BackgroundTask
 
-from engine.detector import SotaPersonDetector
+from engine.detector import DEFAULT_MODEL_KEY, DetectorManager
+from engine.geometry import Calibration
+from engine.renderer import render_annotated_mp4
 
-_detector: Optional[SotaPersonDetector] = None
+_manager = DetectorManager(max_loaded=2)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _detector
-    _detector = SotaPersonDetector(backend=os.getenv("MODEL_BACKEND", "dfine"))
+    # Pre-warm the default SOTA model so first request is instant
+    _manager.get(DEFAULT_MODEL_KEY)
     yield
 
 
 app = FastAPI(
-    title="Contact-Trace SOTA API",
-    version="1.0.0",
-    description="SOTA RF-DETR & D-FINE pedestrian detection API for Contact-Trace GitHub Pages",
+    title="Contact-Trace SOTA Studio",
+    version="2.0.0",
+    description="Native Hugging Face Space serving full Contact-Trace UI + multi-model SOTA inference & MP4 export.",
     lifespan=lifespan,
 )
 
@@ -44,25 +49,57 @@ app.add_middleware(
 )
 
 
+def _parse_calibration(calibration_json: str | None) -> Calibration:
+    if not calibration_json:
+        return Calibration(
+            image_points=((0.04, 0.31), (0.92, 0.24), (0.98, 0.84), (0.02, 0.45)),
+            width_meters=22.0,
+            height_meters=12.0,
+        )
+    data = json.loads(calibration_json)
+    pts = tuple((float(p["x"]), float(p["y"])) for p in data["imagePoints"])
+    return Calibration(
+        image_points=pts,
+        width_meters=float(data.get("widthMeters", 18.0)),
+        height_meters=float(data.get("heightMeters", 14.0)),
+    )
+
+
 @app.get("/api/info")
 def api_info() -> dict:
     return {
-        "service": "Contact-Trace SOTA Web + API",
+        "service": "Contact-Trace SOTA Studio",
+        "version": "2.0.0",
         "docs": "/docs",
         "health": "/health",
+        "models": "/api/models",
         "frontend": "https://rafifmalikdzaki.github.io/contact-trace/",
     }
 
 
 @app.get("/health")
 def health() -> dict:
-    if _detector is None:
-        return {"status": "initializing", "model": "loading", "device": "cpu", "version": "1.0.0"}
+    loaded = _manager.loaded_keys()
+    active_key = loaded[-1] if loaded else DEFAULT_MODEL_KEY
+    model_name = _manager.get(active_key).model_name if loaded else "initializing"
     return {
-        "status": "ok",
-        "model": _detector.model_name,
-        "device": _detector.device,
-        "version": "1.0.0",
+        "status": "ok" if loaded else "initializing",
+        "model": model_name,
+        "defaultModel": DEFAULT_MODEL_KEY,
+        "loadedModels": loaded,
+        "device": _manager.device,
+        "hardware": os.getenv("SPACE_HARDWARE", "cpu-basic"),
+        "version": "2.0.0",
+        "models": _manager.list_models(),
+    }
+
+
+@app.get("/api/models")
+def list_models() -> dict:
+    return {
+        "defaultModel": DEFAULT_MODEL_KEY,
+        "device": _manager.device,
+        "models": _manager.list_models(),
     }
 
 
@@ -70,19 +107,21 @@ def health() -> dict:
 async def analyze_frame(
     file: UploadFile = File(...),
     confidence: float = Form(0.35),
+    model_key: str = Form(DEFAULT_MODEL_KEY),
 ) -> dict:
-    if _detector is None:
-        raise HTTPException(status_code=503, detail="Detector still initializing")
-
     raw = await file.read()
     try:
         img = Image.open(io.BytesIO(raw)).convert("RGB")
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
-    dets = _detector.detect(np.array(img), confidence=confidence)
+    detector = _manager.get(model_key)
+    dets, inf_ms = detector.detect(np.array(img), confidence=confidence)
     return {
-        "model": _detector.model_name,
+        "model": detector.model_name,
+        "modelKey": detector.spec.key,
+        "device": detector.device,
+        "inferenceMs": round(inf_ms, 1),
         "count": len(dets),
         "detections": [d.to_dict() for d in dets],
     }
@@ -94,14 +133,13 @@ async def analyze_video(
     sample_fps: float = Form(6.0),
     confidence: float = Form(0.35),
     max_frames: int = Form(120),
+    model_key: str = Form(DEFAULT_MODEL_KEY),
 ) -> dict:
-    if _detector is None:
-        raise HTTPException(status_code=503, detail="Detector still initializing")
-
     raw = await file.read()
     if len(raw) > 80 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Video exceeds 80 MB limit")
 
+    detector = _manager.get(model_key)
     suffix = os.path.splitext(file.filename or "clip.mp4")[1] or ".mp4"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
         tmp.write(raw)
@@ -123,7 +161,7 @@ async def analyze_video(
                 break
             if idx % stride == 0:
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                dets = _detector.detect(rgb, confidence=confidence)
+                dets, _ = detector.detect(rgb, confidence=confidence)
                 frames.append(
                     {
                         "timeSec": round(idx / src_fps, 3),
@@ -138,12 +176,166 @@ async def analyze_video(
         "fps": round(src_fps, 2),
         "totalFrames": total_frames,
         "sampledFrames": len(frames),
-        "model": _detector.model_name,
+        "model": detector.model_name,
+        "modelKey": detector.spec.key,
         "frames": frames,
     }
+
+
+@app.post("/api/analyze-video-stream")
+async def analyze_video_stream(
+    file: UploadFile = File(...),
+    sample_fps: float = Form(6.0),
+    confidence: float = Form(0.35),
+    max_frames: int = Form(120),
+    model_key: str = Form(DEFAULT_MODEL_KEY),
+) -> StreamingResponse:
+    """Streams NDJSON frame-by-frame SOTA detections with real-time progress telemetry."""
+    raw = await file.read()
+    if len(raw) > 80 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Video exceeds 80 MB limit")
+
+    suffix = os.path.splitext(file.filename or "clip.mp4")[1] or ".mp4"
+    tmp_file = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    tmp_file.write(raw)
+    tmp_file.close()
+    tmp_path = Path(tmp_file.name)
+
+    def event_stream() -> Iterator[bytes]:
+        try:
+            yield (
+                json.dumps({"type": "status", "message": f"Loading {model_key} on {_manager.device.upper()}..."})
+                + "\n"
+            ).encode()
+
+            detector = _manager.get(model_key)
+            cap = cv2.VideoCapture(str(tmp_path))
+            if not cap.isOpened():
+                yield (json.dumps({"type": "error", "message": "Unable to decode video"}) + "\n").encode()
+                return
+
+            src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            stride = max(1, int(round(src_fps / max(0.5, min(15.0, sample_fps)))))
+            expected = (
+                min(max_frames, max(1, (total_frames + stride - 1) // stride))
+                if total_frames > 0
+                else max_frames
+            )
+
+            yield (
+                json.dumps(
+                    {
+                        "type": "meta",
+                        "fps": round(src_fps, 2),
+                        "totalFrames": total_frames,
+                        "expectedSamples": expected,
+                        "model": detector.model_name,
+                        "modelKey": detector.spec.key,
+                    }
+                )
+                + "\n"
+            ).encode()
+
+            idx = 0
+            sampled = 0
+            while sampled < max_frames:
+                ok, bgr = cap.read()
+                if not ok:
+                    break
+                if idx % stride == 0:
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    dets, inf_ms = detector.detect(rgb, confidence=confidence)
+                    sampled += 1
+                    yield (
+                        json.dumps(
+                            {
+                                "type": "frame",
+                                "index": sampled,
+                                "total": expected,
+                                "timeSec": round(idx / src_fps, 3),
+                                "inferenceMs": round(inf_ms, 1),
+                                "count": len(dets),
+                                "detections": [d.to_dict() for d in dets],
+                            }
+                        )
+                        + "\n"
+                    ).encode()
+                idx += 1
+
+            cap.release()
+            yield (
+                json.dumps(
+                    {
+                        "type": "done",
+                        "sampledFrames": sampled,
+                        "model": detector.model_name,
+                        "modelKey": detector.spec.key,
+                    }
+                )
+                + "\n"
+            ).encode()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson")
+
+
+@app.post("/api/render-video")
+async def render_video(
+    file: UploadFile = File(...),
+    calibration_json: str = Form(""),
+    sample_fps: float = Form(8.0),
+    confidence: float = Form(0.35),
+    distance_threshold_m: float = Form(2.0),
+    max_voronoi_radius_m: float = Form(3.6),
+    model_key: str = Form(DEFAULT_MODEL_KEY),
+) -> FileResponse:
+    """Renders and returns a downloadable H.264 MP4 with Voronoi mesh & Tactical HUD."""
+    raw = await file.read()
+    if len(raw) > 80 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Video exceeds 80 MB limit")
+
+    cal = _parse_calibration(calibration_json or None)
+    detector = _manager.get(model_key)
+
+    suffix = os.path.splitext(file.filename or "clip.mp4")[1] or ".mp4"
+    in_tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    in_tmp.write(raw)
+    in_tmp.close()
+    in_path = Path(in_tmp.name)
+
+    out_tmp = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+    out_tmp.close()
+    out_path = Path(out_tmp.name)
+
+    try:
+        render_annotated_mp4(
+            input_path=in_path,
+            output_path=out_path,
+            detector=detector,
+            calibration=cal,
+            confidence=confidence,
+            distance_threshold_m=distance_threshold_m,
+            max_voronoi_radius_m=max_voronoi_radius_m,
+            sample_fps=sample_fps,
+            max_frames=120,
+        )
+    except Exception as exc:
+        in_path.unlink(missing_ok=True)
+        out_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail=f"Render failed: {exc}") from exc
+    finally:
+        in_path.unlink(missing_ok=True)
+
+    return FileResponse(
+        path=str(out_path),
+        media_type="video/mp4",
+        filename="contact-trace-annotated.mp4",
+        background=BackgroundTask(lambda p: Path(p).unlink(missing_ok=True), str(out_path)),
+    )
 
 
 _STATIC_DIR = Path(__file__).parent / "static"
 if _STATIC_DIR.is_dir():
     app.mount("/", StaticFiles(directory=str(_STATIC_DIR), html=True), name="static")
-

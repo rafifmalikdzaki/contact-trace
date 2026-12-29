@@ -10,16 +10,16 @@ import cv2
 import numpy as np
 
 from .contact_tracer import ContactTracer
-from .detector import SotaPersonDetector
+from .detector import DEFAULT_MODEL_KEY, DetectorManager, MODEL_REGISTRY
 from .geometry import Calibration, apply_homography, build_homography
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Contact-Trace SOTA CLI (RF-DETR / D-FINE + Metric Contact Graph)"
+        description="Contact-Trace SOTA CLI (D-FINE / RT-DETRv2 / RF-DETR + Metric Contact Graph)"
     )
     parser.add_argument("video", type=Path, help="Input video file path")
-    parser.add_argument("--backend", choices=["rfdetr", "dfine"], default="dfine")
+    parser.add_argument("--model", choices=list(MODEL_REGISTRY.keys()), default=DEFAULT_MODEL_KEY)
     parser.add_argument("--confidence", type=float, default=0.35)
     parser.add_argument("--sample-fps", type=float, default=6.0)
     parser.add_argument("--width-m", type=float, default=18.0)
@@ -35,7 +35,7 @@ def main() -> None:
     src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     stride = max(1, int(round(src_fps / max(0.5, args.sample_fps))))
 
-    detector = SotaPersonDetector(backend=args.backend)
+    detector = DetectorManager().get(args.model)
     cal = Calibration(
         image_points=((0.22, 0.14), (0.78, 0.14), (0.96, 0.92), (0.04, 0.92)),
         width_meters=args.width_m,
@@ -54,7 +54,7 @@ def main() -> None:
             break
         if frame_idx % stride == 0:
             rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            dets = detector.detect(rgb, confidence=args.confidence)
+            dets, _ = detector.detect(rgb, confidence=args.confidence)
             if dets:
                 foot_pts = np.array(
                     [[(d.xmin + d.xmax) * 0.5, d.ymax] for d in dets], dtype=np.float64
